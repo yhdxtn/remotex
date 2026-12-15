@@ -41,6 +41,11 @@ func (a *app) device(next deviceHandler) http.HandlerFunc {
 }
 
 type deviceView struct {
+	Active       bool   `json:"active"`
+	OwnerEnabled bool   `json:"owner_enabled"`
+	Registered   bool   `json:"registered"`
+	OwnerName    string `json:"owner_name,omitempty"`
+
 	ID       string     `json:"id"`
 	Owner    string     `json:"owner_id"`
 	Name     string     `json:"name"`
@@ -61,7 +66,7 @@ func (a *app) listDevices(ctx context.Context, sql string, args ...any) ([]devic
 	keys := []string{}
 	for rows.Next() {
 		var d deviceView
-		if err := rows.Scan(&d.ID, &d.Owner, &d.Name, &d.OS, &d.Version, &d.Enabled, &d.LastSeen); err != nil {
+		if err := rows.Scan(&d.ID, &d.Owner, &d.Name, &d.OS, &d.Version, &d.Enabled, &d.LastSeen, &d.Active, &d.OwnerEnabled, &d.Registered, &d.OwnerName); err != nil {
 			return nil, err
 		}
 		result = append(result, d)
@@ -90,7 +95,7 @@ func (a *app) devices(w http.ResponseWriter, r *http.Request, p userPrincipal) {
 		return
 	}
 	devices, err := a.listDevices(r.Context(),
-		"SELECT d.id::text,d.owner_id::text,d.name,d.os,d.version,d.enabled AND u.enabled,d.last_seen FROM devices d JOIN users u ON u.id=d.owner_id "+
+		"SELECT d.id::text,d.owner_id::text,d.name,d.os,d.version,d.enabled AND u.enabled,d.last_seen,d.enabled,u.enabled,EXISTS(SELECT 1 FROM device_credentials WHERE device_id=d.id),'' FROM devices d JOIN users u ON u.id=d.owner_id "+
 			"WHERE d.owner_id=$1 OR (d.enabled AND u.enabled AND EXISTS(SELECT 1 FROM device_authorizations g JOIN devices s ON s.id=g.source_id WHERE g.target_id=d.id AND s.id=NULLIF($2,'')::uuid AND s.owner_id=$1 AND s.enabled)) ORDER BY d.name,d.id LIMIT 500", p.ID, source)
 	if err != nil {
 		internal(w, err)
@@ -169,7 +174,7 @@ func (a *app) grant(w http.ResponseWriter, r *http.Request, p userPrincipal) {
 	}
 	defer tx.Rollback(ctx)
 	var allowed bool
-	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id=d.owner_id WHERE d.id=$1 AND d.owner_id=$2 AND d.enabled AND u.enabled)", target, p.ID).Scan(&allowed)
+	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id=d.owner_id WHERE d.id=$1 AND ((d.owner_id=$2 AND d.enabled AND u.enabled) OR $3::boolean))", target, p.ID, p.Admin && r.Method == "DELETE").Scan(&allowed)
 	if err != nil {
 		internal(w, err)
 		return
@@ -224,7 +229,7 @@ func (a *app) disableDevice(w http.ResponseWriter, r *http.Request, p userPrinci
 		return
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, "UPDATE devices SET enabled=false WHERE id=$1 AND (owner_id=$2 OR $3::boolean) AND enabled", id, p.ID, p.Admin)
+	tag, err := tx.Exec(ctx, "UPDATE devices SET enabled=false WHERE id=$1 AND (owner_id=$2 OR $3::boolean) AND EXISTS(SELECT 1 FROM device_credentials WHERE device_id=devices.id)", id, p.ID, p.Admin)
 	if err != nil {
 		internal(w, err)
 		return

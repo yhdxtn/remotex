@@ -15,6 +15,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLocalSocket>
+#include <QLocalServer>
+#include <QDir>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
@@ -35,7 +38,7 @@ public:
     Window()
     {
         setWindowTitle("RemoteX");
-        resize(860, 570);
+        resize(1060, 660);
         auto *layout = new QVBoxLayout(this);
         auto *title = new QLabel("RemoteX");
         title->setStyleSheet("font-size: 26px; font-weight: 700; color: #17675f; padding: 9px;");
@@ -57,18 +60,27 @@ public:
             request("PATCH","/connections/"+id,deviceKey,{{"state","ended"}},[](int,const QJsonDocument &){});
         };
         connect(&devices,&QTableWidget::cellDoubleClicked,this,[this]{requestConnection();});
-        timer.setInterval(4000);
+        timer.setInterval(2300);
         connect(&timer, &QTimer::timeout, this, [this] { tick(); });
         if (remember->isChecked())
             QTimer::singleShot(0, this, [this] { signIn(true); });
     }
 
+    void handoff(const QString &url) {
+        auto m=QRegularExpression("^remotex://connect/([A-Za-z0-9_-]{43})$").match(url);
+        if(!m.hasMatch())return;
+        showNormal(); raise(); activateWindow();
+        ticket=m.captured(1);
+        if(deviceId.isEmpty()) status.setText("请登录与网页相同的账号以连接设备");
+        else tick();
+    }
     ~Window() override {desktop.stop();}
 
 private:
     using Completion = std::function<void(int, const QJsonDocument &)>;
     Desktop desktop{this};
-    QString waiting;
+    QString waiting,ticket;
+    bool accepting=false;
     QNetworkAccessManager network;
     QSettings settings;
     QElapsedTimer lastRefresh, lastHeartbeat;
@@ -100,7 +112,7 @@ private:
         remember->setChecked(settings.value("remember", false).toBool());
         loginButton = new QPushButton("登录");
         layout->addRow("平台地址", server);
-        layout->addRow("邮箱", email);
+        layout->addRow("账号或邮箱", email);
         layout->addRow("密码", password);
         layout->addRow(remember);
         layout->addRow(loginButton);
@@ -127,11 +139,18 @@ private:
         search->setPlaceholderText("搜索设备");
         connect(search, &QLineEdit::textChanged, this, [this] { renderDevices(); });
         layout->addWidget(search);
-        configure(devices, {"设备", "状态", "系统", "版本"});
+        configure(devices, {"设备", "设备 ID", "状态", "系统", "版本"});
+        devices.horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
         layout->addWidget(&devices, 2);
         auto *deviceActions = new QHBoxLayout;
         addButton(deviceActions,"连接桌面",[this] { requestConnection(); });
-        addButton(deviceActions,"添加授权",[this] { grant(true); });
+        addButton(deviceActions,"复制设备 ID",[this] {
+            auto id=selected(devices);
+            if(!id.isEmpty()){QApplication::clipboard()->setText(id);status.setText("已复制设备 ID");}
+        });
+        addButton(deviceActions,"信任设备",[this] { trustDevice(); });
+        addButton(deviceActions,"查看授权",[this] { showGrants(); });
+        addButton(deviceActions,"逐次授权",[this] { grant(true); });
         addButton(deviceActions,"撤销授权",[this] { grant(false); });
         layout->addLayout(deviceActions);
         layout->addWidget(new QLabel("连接审批"));
@@ -208,7 +227,7 @@ private:
         }
         const auto key = document.object().value("error").toString();
         const QHash<QString,QString> errors{
-            {"invalid_credentials","邮箱或密码错误"}, {"device_grant_required","目标设备尚未授权本机"},
+            {"invalid_credentials","账号或密码错误"}, {"device_grant_required","目标设备尚未授权本机"},
             {"target_offline","目标设备离线"}, {"request_already_open","已有等待中的请求或有效授权"},
             {"transition_unavailable","该请求已失效，或这台设备无权执行此操作"},
             {"try_again_later","请求频率过高，请稍后重试"},
@@ -281,6 +300,8 @@ private:
     {
         desktop.stop();
         requesting=false;
+        accepting=false;
+        ticket.clear();
         waiting.clear();
         ++generation;
         working = false;
@@ -351,7 +372,7 @@ private:
         }
         if (deviceKey.isEmpty()) {
             request("POST","/devices",access,{{"name",QSysInfo::machineHostName()},
-                    {"os",QSysInfo::prettyProductName()},{"version","0.2.0"}},
+                    {"os",QSysInfo::prettyProductName()},{"version","0.3.0"}},
                     [this](int code,const QJsonDocument &data) {
                 working = false;
                 if (code != 201) {
@@ -372,8 +393,8 @@ private:
                 if (code != 200) {
                     working = false;
                     if (code == 401) {
-                        timer.stop();
-                        status.setText("设备凭证已被撤销，请联系管理员");
+                        desktop.stop();
+                        status.setText("设备已暂停或注销，恢复后将重试。注销设备请重新注册。");
                     } else {
                         message(code,data);
                     }
@@ -400,6 +421,17 @@ private:
             }
             deviceData = data.array();
             renderDevices();
+            if(!ticket.isEmpty()){
+                const QString raw=ticket;
+                ticket.clear();
+                request("POST","/devices/self/launch",deviceKey,{{"ticket",raw}},[this](int code,const QJsonDocument &doc){
+                    working=false;
+                    if(code!=200){status.setText("网页连接请求已过期或本机未获授权，请重新选择设备");return;}
+                    const auto target=doc.object()["target"].toString();
+                    if(!target.isEmpty())requestConnection(target);
+                });
+                return;
+            }
             request("GET","/devices/self/events",deviceKey,{},[this](int code,const QJsonDocument &data) {
                 working = false;
                 if (code == 200) {
@@ -409,6 +441,27 @@ private:
                         const auto record=entry.toObject();
                         const auto id=record.value("id").toString();
                         const auto state=record.value("state").toString();
+                        if(state=="pending" && record["target_id"].toString()==deviceId && !accepting &&
+                           desktop.session().isEmpty() && waiting.isEmpty() && !requesting){
+                            auto marker=record["trust_id"].toString();
+                            auto source=record["source_id"].toString();
+                            auto saved=unprotectSecret(settings.value(trustKey(source)).toByteArray());
+                            if(!marker.isEmpty() && saved==marker.toUtf8()){
+                                accepting=true;
+                                request("PATCH","/connections/"+id,deviceKey,{{"state","approved"},{"trust_id",marker}},
+                                    [this,id,source,marker](int rc,const QJsonDocument &doc){
+                                        accepting=false;
+                                        if(rc!=204){message(rc,doc);return;}
+                                        if(!desktop.session().isEmpty()||unprotectSecret(settings.value(trustKey(source)).toByteArray())!=marker.toUtf8()){
+                                            request("PATCH","/connections/"+id,deviceKey,{{"state","ended"}},[](int,const QJsonDocument &){});
+                                            return;
+                                        }
+                                        showNormal();raise();
+                                        desktop.start(origin.toString(),id,deviceKey,false);
+                                    });
+                                return;
+                            }
+                        }
                         if (!desktop.session().isEmpty() && id==desktop.session() && state!="approved")
                             desktop.stop();
                         if (!waiting.isEmpty() && id==waiting && state!="pending") {
@@ -453,7 +506,7 @@ private:
             const auto name = d.value("name").toString();
             if (!name.contains(search->text(),Qt::CaseInsensitive) && !id.contains(search->text()))
                 continue;
-            addRow(devices,id,{id == deviceId ? name+"（本机）" : name,
+            addRow(devices,id,{id == deviceId ? name+"（本机）" : name,id,
                d.value("online").toBool() ? "在线" : "离线",
                d.value("os").toString(),d.value("version").toString()},prior);
         }
@@ -488,9 +541,10 @@ private:
         });
     }
 
-    void requestConnection()
+    void requestConnection(QString target={})
     {
-        const auto target = selected(devices);
+        if(target.isEmpty())target=selected(devices);
+        if(accepting){status.setText("正在处理可信设备请求");return;}
         if (target.isEmpty() || target == deviceId) {
             status.setText("请选择另一台设备");
             return;
@@ -508,6 +562,60 @@ private:
         });
     }
 
+    QString trustKey(const QString &peer) const{
+        return profile+"/trusted/"+deviceId+"/"+peer;
+    }
+    void showGrants(){
+        if(deviceId.isEmpty())return;
+        request("GET","/devices/self/grants",deviceKey,{},[this](int code,const QJsonDocument &doc){
+            if(code!=200){message(code,doc);return;}
+            QStringList lines;
+            for(const auto &item:doc.array()){
+                const auto g=item.toObject();
+                const auto peer=g["source_id"].toString();
+                const auto marker=g["trust_id"].toString();
+                const bool trusted=!marker.isEmpty()&&unprotectSecret(settings.value(trustKey(peer)).toByteArray())==marker.toUtf8();
+                lines<<(trusted?"[可信] ":"[逐次同意] ")+g["name"].toString()+"  "+peer;
+            }
+            if(lines.isEmpty()){status.setText("本机暂未授权其他设备");return;}
+            bool ok=false;
+            auto line=QInputDialog::getItem(this,"本机授权","选择要撤销的授权，取消可保留全部授权",lines,0,false,&ok);
+            if(ok && !line.isEmpty())revoke(line.right(36));
+        });
+    }
+    void revoke(const QString &peer){
+        settings.remove(trustKey(peer));
+        request("DELETE","/devices/"+deviceId+"/grants/"+peer,access,{},[this](int code,const QJsonDocument &doc){
+            message(code,doc,"已撤销授权");
+            tick();
+        });
+    }
+    void trustDevice(){
+        if(deviceId.isEmpty())return;
+        QString peer=selected(devices);
+        if(peer.isEmpty()||peer==deviceId){
+            bool ok=false;
+            peer=QInputDialog::getText(this,"信任设备","控制端设备 ID",QLineEdit::Normal,{},&ok).trimmed();
+            if(!ok)return;
+        }
+        if(!QRegularExpression("^[a-f0-9-]{36}$").match(peer).hasMatch()||peer==deviceId){status.setText("请选择其他设备");return;}
+        if(QMessageBox::question(this,"信任此控制端",
+            "允许设备 "+peer+" 在本机登录 RemoteX 期间直接查看桌面、收听声音、操作键鼠并交换文件？后续连接不再询问，可随时停止共享或撤销授权。",
+            QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+        rememberTrust(peer);
+    }
+    void rememberTrust(const QString &peer){
+        request("PUT","/devices/self/trust/"+peer,deviceKey,{},[this,peer](int code,const QJsonDocument &doc){
+            if(code!=200){message(code,doc);return;}
+            const auto marker=doc.object()["trust_id"].toString().toUtf8();
+            const auto sealed=protectSecret(marker);
+            if(marker.isEmpty()||sealed.isEmpty()){status.setText("未能安全保存信任，只允许逐次同意");return;}
+            settings.setValue(trustKey(peer),sealed);
+            settings.sync();
+            status.setText(settings.status()==QSettings::NoError?"已信任此设备，后续连接无需再次确认":"无法保存信任设置");
+            tick();
+        });
+    }
     void grant(bool allow)
     {
         if (deviceId.isEmpty())
@@ -517,6 +625,7 @@ private:
                                                  QLineEdit::Normal,{},&ok).trimmed();
         if (!ok || !QRegularExpression("^[a-f0-9-]{36}$").match(code).hasMatch())
             return;
+        if(!allow){revoke(code);return;}
         action(allow?"PUT":"DELETE","/devices/"+deviceId+"/grants/"+code,access,{},
                allow?"已添加设备授权":"已撤销设备授权");
     }
@@ -566,8 +675,36 @@ int main(int argc, char **argv)
         const auto output=protectSecret(input);
         return output.isEmpty() || output==input || unprotectSecret(output)!=input || !QSslSocket::supportsSsl();
     }
+    const auto pipeName=QStringLiteral("RemoteX-")+QString::fromLatin1(QCryptographicHash::hash(QDir::homePath().toUtf8(),QCryptographicHash::Sha256).toHex().left(24));
+    const auto url=application.arguments().value(1);
+    QLocalServer server;
+    server.setSocketOptions(QLocalServer::UserAccessOption);
+    QLocalSocket prior;
+    prior.connectToServer(pipeName);
+    if(prior.waitForConnected(500)){
+        prior.write(url.toUtf8().left(128)+"\n");
+        prior.waitForBytesWritten(1500);
+        prior.disconnectFromServer();
+        return 0;
+    }
     Window window;
+    QObject::connect(&server,&QLocalServer::newConnection,&window,[&]{
+        while(auto *socket=server.nextPendingConnection()){
+            socket->setReadBufferSize(150);
+            QObject::connect(socket,&QLocalSocket::disconnected,socket,&QObject::deleteLater);
+            auto receive=[&window,socket]{
+                if(!socket->canReadLine())return;
+                window.showNormal();window.raise();window.activateWindow();
+                window.handoff(QString::fromUtf8(socket->readLine()).trimmed());
+                socket->disconnectFromServer();
+            };
+            QObject::connect(socket,&QLocalSocket::readyRead,&window,receive);
+            receive();
+        }
+    });
+    if(!server.listen(pipeName))return 2;
     window.show();
+    if(!url.isEmpty())window.handoff(url);
     return application.exec();
 }
 

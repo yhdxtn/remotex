@@ -1,0 +1,16 @@
+start
+13:57:54 request single-use web handoff
+13:57:54 等待目标设备同意桌面、键鼠与音频共享…
+13:57:56 正在协商安全连接…
+13:58:23 P2P · 正在启动桌面串流
+13:58:29 test pattern matched
+13:58:29 1280x720 frames=7 audio=94080 peak=2011 SDL_consumed=30960
+13:58:29 1280x720 frames=11 audio=104880 peak=2011 SDL_consumed=41520
+13:58:30 1280x720 frames=27 audio=150240 peak=2011 SDL_consumed=86640
+13:58:31 1280x720 frames=41 audio=195360 peak=2011 SDL_consumed=131760
+13:58:32 1280x720 frames=60 audio=249120 peak=2011 SDL_consumed=185520
+13:58:33 1280x720 frames=74 audio=293760 peak=2011 SDL_consumed=230160
+13:58:34 1280x720 frames=89 audio=348960 peak=2011 SDL_consumed=275280
+13:58:35 ending
+13:58:37 已结束远程连接
+13:58:37 closed

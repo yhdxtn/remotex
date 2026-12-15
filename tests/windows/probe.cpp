@@ -156,9 +156,30 @@ int main(int argc,char**argv){
             }
         }
         if(clicked||w.deviceId.isEmpty()||w.working)return;
+        if(host&&data["reuse"].toBool()){
+            clicked=true;
+            record("use saved host trust; no host interaction");
+            return;
+        }
+        if(host&&data["trusted"].toBool()){
+            clicked=true;
+            record("trust only designated test device once, no per-session approval");
+            w.rememberTrust(peer);
+            return;
+        }
         if(!host){
+            if(clock.elapsed()<5500)return;
             for(int i=0;i<w.devices.rowCount();++i)if(w.devices.item(i,0)->data(Qt::UserRole).toString()==peer){
-                w.devices.selectRow(i);clicked=true;record("click viewer");
+                w.devices.selectRow(i);clicked=true;
+                if(data["launch"].toBool()){
+                    record("request single-use web handoff");
+                    w.request("POST","/devices/"+peer+"/launch",w.access,{},[&](int code,const QJsonDocument &doc){
+                        if(code!=201){record("ticket unavailable");app.exit(6);return;}
+                        w.handoff("remotex://connect/"+doc.object()["ticket"].toString());
+                    });
+                    break;
+                }
+                record("click viewer");
                 for(auto *b:w.findChildren<QPushButton*>())if(b->text()=="连接桌面")b->click();
                 break;
             }

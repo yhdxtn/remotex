@@ -34,3 +34,5 @@ client/package-windows.ps1 会调用 CMake 构建、Qt 部署工具、客户端�
 2. 用 cmake -S client -B build-probe -G Ninja -DRX_WINDOWS_PROBE=ON -DNATIVE=D:/native -DCMAKE_PREFIX_PATH=D:/Qt/6.8.3/msvc2022_64 -DCMAKE_BUILD_TYPE=Release 和 cmake --build build-probe 构建 Probe.exe。把它放入两台测试机各自的独立 MSI 解包镜像 bin 目录。以含 probe.json 的目录为当前目录，分别运行 bin/Probe.exe。测试驱动只对指定测试设备审批，显示全屏测试色块并播放测试音，匹配图像后向测试窗发送一次点击和 F15。不要在日常使用中的桌面运行。
 3. 先验证正常路径。随后只在主机的独立测试副本中用 go build -tags rx_dropudp -o D:/lab/bin/rxlink.exe ./cmd/rxlink（工作目录 server）替换网络组件并重复。记录 probe.log 以及主机的 ice-fault.log。此开关丢弃直接 UDP 发送，保留默认的 ICE 候选选择过程，目标是观察 relay 和真实媒体。无需修改防火墙。测试后恢复 MSI 中的 rxlink.exe。
 4. 双方退出码应为 0。查看日志中画面匹配、帧数、音频消费、鼠标和按键，核对管理后台的路径。原始记录见 docs/evidence。
+
+0.3.0 可信设备联调可在专用被控端测试配置加入布尔字段 trusted=true。首次测试成功后改为 reuse=true，保持同一 Windows 用户和测试配置目录，在控制端设置 launch=true 即可验证重复登录后以单次网页票据发起串流。该模式测试票据签发、客户端解析和实际连接，不包含浏览器外部应用打开提示。

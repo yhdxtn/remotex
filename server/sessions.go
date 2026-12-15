@@ -89,7 +89,10 @@ func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p deviceP
 		fail(w, 400, "invalid_connection")
 		return
 	}
-	var in struct{ State string }
+	var in struct {
+		State   string
+		TrustID string `json:"trust_id"`
+	}
 	if !read(w, r, &in) {
 		return
 	}
@@ -107,6 +110,22 @@ func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p deviceP
 	if _, err = deviceIdentity(ctx, tx, p.Hash); noRows(w, err, "device_disabled") {
 		return
 	}
+	if in.TrustID != "" {
+		var ok bool
+		if in.State != "approved" || !uuidPattern.MatchString(in.TrustID) {
+			fail(w, 400, "invalid_trust")
+			return
+		}
+		err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM connection_sessions c JOIN device_authorizations g USING(target_id,source_id) WHERE c.id=$1 AND c.target_id=$2 AND g.trust_id=$3)", id, p.ID, in.TrustID).Scan(&ok)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if !ok {
+			fail(w, 403, "invalid_trust")
+			return
+		}
+	}
 	tag, err := tx.Exec(ctx, "UPDATE connection_sessions SET state=$3, expires_at=CASE WHEN $3='approved' THEN now()+interval '15 minutes' ELSE expires_at END, ended_at=CASE WHEN $3='approved' THEN NULL ELSE now() END "+
 		"WHERE id=$1 AND expires_at>now() AND (($3='ended' AND state IN ('pending','approved') AND (source_id=$2 OR target_id=$2)) OR ($3 IN ('approved','denied') AND state='pending' AND target_id=$2 AND EXISTS(SELECT 1 FROM device_authorizations g WHERE g.source_id=connection_sessions.source_id AND g.target_id=connection_sessions.target_id)))", id, p.ID, in.State)
 	if err != nil {
@@ -117,7 +136,11 @@ func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p deviceP
 		fail(w, 409, "transition_unavailable")
 		return
 	}
-	if err = audit(ctx, tx, p.Owner, "connection."+in.State, id); err == nil {
+	event := "connection." + in.State
+	if in.TrustID != "" {
+		event = "connection.trusted"
+	}
+	if err = audit(ctx, tx, p.Owner, event, id); err == nil {
 		err = tx.Commit(ctx)
 	}
 	if err != nil {
@@ -132,7 +155,7 @@ const jsonList = "SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) FROM ("
 
 func (a *app) sessionSnapshot(ctx context.Context, p devicePrincipal) (json.RawMessage, error) {
 	var result json.RawMessage
-	err := a.db.QueryRow(ctx, jsonList+visibleSessions+" WHERE source_id=$1 OR target_id=$1 ORDER BY created_at DESC LIMIT 80) t", p.ID).Scan(&result)
+	err := a.db.QueryRow(ctx, jsonList+"SELECT c.*,CASE WHEN c.target_id=$1 AND c.state='pending' THEN g.trust_id END AS trust_id FROM ("+visibleSessions+") c LEFT JOIN device_authorizations g USING (target_id,source_id) WHERE c.source_id=$1 OR c.target_id=$1 ORDER BY c.created_at DESC LIMIT 80) t", p.ID).Scan(&result)
 	return result, err
 }
 

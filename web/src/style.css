@@ -40,3 +40,24 @@ small{display:block;color:#536372;overflow-wrap:anywhere}
 @media(max-width:900px){.layout{grid-template-columns:160px minmax(0,1fr)}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:580px){.layout{display:block}aside{gap:11px}nav{display:flex;flex-wrap:wrap}.identity{display:flex;align-items:center}.workspace{padding:20px 12px}.tools .caption{display:none}}
 
+nav button,.identity button{display:flex;align-items:center;gap:12px;font-size:14px}
+nav button .el-icon,.identity .el-icon{font-size:18px}
+aside{position:sticky;top:0;height:100vh}
+nav button.active{background:#116961;color:#fff}
+.cards article{cursor:pointer;transition:border-color .2s}
+.cards article:hover{border-color:#1ca997}
+.cards article>.el-icon,.profile>.el-icon{float:right;background:#e2f5f0;color:#087c72;font-size:22px;border-radius:12px;padding:10px;box-sizing:content-box}
+.cards article:nth-child(2)>.el-icon{background:#e8f1ff;color:#3061ca}
+.cards article:nth-child(4)>.el-icon{background:#f0edff;color:#6544b6}
+.table-panel .el-table{--el-table-header-bg-color:#f6f8fb;--el-table-header-text-color:#4b6073;--el-table-text-color:#20374a;--el-table-row-hover-bg-color:#f3faf8;--el-table-border-color:#edf1f5}
+.table-panel .el-table td{padding:13px 0}
+.table-panel small,.uuid,.help{font-size:12px;line-height:1.6;color:#64768a;margin:3px 0 0}
+.uuid{display:flex;align-items:center;gap:6px;font-family:Consolas,monospace;user-select:all}
+.help{margin:0 0 14px;font-size:13px}
+.el-pagination,.actions{display:flex;justify-content:flex-end;padding:18px 0 8px}
+.profile{padding:20px}
+.profile .el-button{margin-left:auto}
+.tools{flex-wrap:wrap}
+.login-panel .el-input__wrapper{border-radius:8px}
+.login-shell{background-color:#0d2534;background-image:radial-gradient(ellipse at 80% 100%,#15534d,transparent 68%),radial-gradient(#ffffff12 1px,transparent 1px);background-size:auto,22px 22px}
+@media(max-width:720px){aside{position:static;height:auto}.tools .caption{display:none}.table-head .el-input{width:185px}.table-panel{padding:0 8px 8px}.workspace{padding:18px 10px}.profile{overflow-wrap:anywhere}nav button{white-space:nowrap}.cards article>.el-icon{font-size:15px;padding:6px}}

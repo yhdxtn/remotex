@@ -18,6 +18,12 @@ import (
 )
 
 var emailPattern = regexp.MustCompile("^[a-z0-9][a-z0-9.!_%+-]*@[a-z0-9][a-z0-9.-]*[.][a-z]{2,}$")
+var namePattern = regexp.MustCompile("^[a-z0-9][a-z0-9_.-]{2,63}$")
+
+func loginName(value string) bool {
+	return len(value) <= 254 && (namePattern.MatchString(value) || emailPattern.MatchString(value))
+}
+
 var uuidPattern = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 var errCredentials = errors.New("invalid email or password length")
 var errExists = errors.New("account already exists")
@@ -52,8 +58,8 @@ func passwordMatches(encoded, password string) bool {
 	return subtle.ConstantTimeCompare(hash, argon2.IDKey([]byte(password), salt, 3, 64*1024, 1, 32)) == 1
 }
 
-func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role string) error {
-	if len(email) > 254 || !emailPattern.MatchString(email) || !validPassword(password) {
+func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role string, actor ...string) error {
+	if !loginName(email) || !validPassword(password) {
 		return errCredentials
 	}
 	hash := passwordHash(password)
@@ -73,7 +79,11 @@ func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role str
 	if _, err = tx.Exec(ctx, "INSERT INTO user_roles(user_id,role) VALUES($1,$2)", id, role); err != nil {
 		return err
 	}
-	if err = audit(ctx, tx, id, "account.created", role); err != nil {
+	author, subject := id, role
+	if len(actor) > 0 {
+		author, subject = actor[0], id+"/"+role
+	}
+	if err = audit(ctx, tx, author, "account.created", subject); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -186,7 +196,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.Email = normalizeEmail(in.Email)
-	if len(in.Email) > 254 || !emailPattern.MatchString(in.Email) || len(in.Password) > 128 {
+	if !loginName(in.Email) || len(in.Password) > 128 {
 		fail(w, 401, "invalid_credentials")
 		return
 	}

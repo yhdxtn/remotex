@@ -7,7 +7,7 @@ import (
 
 func (a *app) adminSnapshot(w http.ResponseWriter, r *http.Request, p userPrincipal) {
 	ctx := r.Context()
-	devices, err := a.listDevices(ctx, "SELECT d.id::text,d.owner_id::text,d.name,d.os,d.version,d.enabled AND u.enabled,d.last_seen FROM devices d JOIN users u ON u.id=d.owner_id ORDER BY d.created_at DESC LIMIT 500")
+	devices, err := a.listDevices(ctx, "SELECT d.id::text,d.owner_id::text,d.name,d.os,d.version,d.enabled AND u.enabled,d.last_seen,d.enabled,u.enabled,EXISTS(SELECT 1 FROM device_credentials WHERE device_id=d.id),u.email FROM devices d JOIN users u ON u.id=d.owner_id ORDER BY d.created_at DESC LIMIT 500")
 	if err != nil {
 		internal(w, err)
 		return
@@ -18,16 +18,16 @@ func (a *app) adminSnapshot(w http.ResponseWriter, r *http.Request, p userPrinci
 		internal(w, err)
 		return
 	}
-	var users, sessions, logs json.RawMessage
+	var users, sessions, logs, grants json.RawMessage
 	err = a.db.QueryRow(ctx, "SELECT ("+jsonList+
-		"SELECT u.id,u.email,u.enabled,u.created_at,EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id=u.id AND role='admin') AS admin,(SELECT count(*) FROM devices WHERE owner_id=u.id) AS devices FROM users u ORDER BY u.created_at DESC LIMIT 250) t),("+
+		"SELECT u.id,u.email,u.enabled,u.created_at,(SELECT count(*) FROM user_sessions us WHERE us.user_id=u.id AND us.revoked_at IS NULL AND us.refresh_until>now()) AS sessions,(SELECT max(created_at) FROM user_sessions us WHERE us.user_id=u.id) AS last_login,EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id=u.id AND role='admin') AS admin,(SELECT count(*) FROM devices WHERE owner_id=u.id) AS devices FROM users u ORDER BY u.created_at DESC LIMIT 250) t),("+
 		jsonList+"SELECT c.*,to_jsonb(s) AS stats FROM ("+visibleSessions+") c LEFT JOIN connection_statistics s ON s.session_id=c.id ORDER BY c.created_at DESC LIMIT 150) t),("+
-		jsonList+"SELECT id,user_id,event,subject,created_at FROM audit_logs ORDER BY id DESC LIMIT 250) t)").Scan(&users, &sessions, &logs)
+		jsonList+"SELECT id,user_id,event,subject,created_at FROM audit_logs ORDER BY id DESC LIMIT 250) t),("+jsonList+"SELECT target_id, source_id, created_at, trust_id IS NOT NULL AS trusted FROM device_authorizations ORDER BY created_at DESC LIMIT 1000) t)").Scan(&users, &sessions, &logs, &grants)
 	if err != nil {
 		internal(w, err)
 		return
 	}
-	reply(w, 200, map[string]any{"totals": totals, "users": users, "devices": devices, "connections": sessions, "audit": logs})
+	reply(w, 200, map[string]any{"grants": grants, "totals": totals, "users": users, "devices": devices, "connections": sessions, "audit": logs})
 }
 
 func (a *app) adminUser(w http.ResponseWriter, r *http.Request, p userPrincipal) {
@@ -51,7 +51,10 @@ func (a *app) adminUser(w http.ResponseWriter, r *http.Request, p userPrincipal)
 		return
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, "UPDATE users SET enabled=$2 WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM user_roles WHERE user_id=$1 AND role='admin')", id, *in.Enabled)
+	if !liveAdmin(w, r, tx, p) {
+		return
+	}
+	tag, err := tx.Exec(ctx, "UPDATE users SET enabled=$2 WHERE id=$1 AND id<>$3", id, *in.Enabled, p.ID)
 	if err != nil {
 		internal(w, err)
 		return

@@ -82,6 +82,19 @@ function Write-Contents([System.IO.DirectoryInfo]$Folder) {
             $xml.WriteEndElement()
         }
         $xml.WriteEndElement()
+        if ($relative -eq 'bin/RemoteX.exe') {
+            foreach ($reg in @(
+                @{Key='Software\Classes\remotex'; Value='URL:RemoteX Desktop'},
+                @{Key='Software\Classes\remotex'; Name='URL Protocol'; Value=''},
+                @{Key='Software\Classes\remotex\shell\open\command'; Value=('"[#F_' + $hash + ']" "%1"')}
+            )) {
+                $xml.WriteStartElement('RegistryValue')
+                $xml.WriteAttributeString('Root','HKCU')
+                $xml.WriteAttributeString('Type','string')
+                foreach ($attr in $reg.Keys) { $xml.WriteAttributeString($attr, $reg[$attr]) }
+                $xml.WriteEndElement()
+            }
+        }
         $xml.WriteStartElement('RegistryValue')
         $xml.WriteAttributeString('Root', 'HKCU')
         $xml.WriteAttributeString('Key', 'Software\RemoteX\Installer')
@@ -109,7 +122,7 @@ try {
     $xml.WriteStartElement('Package')
     $xml.WriteAttributeString('Name', 'RemoteX')
     $xml.WriteAttributeString('Manufacturer', 'RemoteX')
-    $xml.WriteAttributeString('Version', '0.2.0')
+    $xml.WriteAttributeString('Version', '0.3.0')
     $xml.WriteAttributeString('UpgradeCode', 'f4a1d046-562b-4f29-87b2-48144c503c35')
     $xml.WriteAttributeString('Scope', 'perUser')
     $xml.WriteStartElement('MajorUpgrade')
