@@ -1,0 +1,98 @@
+name: remotex
+x-logging: &service-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+services:
+  postgres:
+    image: postgres:18.6-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: remotex
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Run deploy/scripts/init-env.sh}
+      REMOTEX_DB_PASSWORD: ${POSTGRES_PASSWORD:?Run deploy/scripts/init-env.sh}
+      TZ: UTC
+    volumes:
+      - pg-data:/var/lib/postgresql
+      - ./deploy/init-database.sql:/docker-entrypoint-initdb.d/10-remotex.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "remotex", "-d", "remotex"]
+      interval: 4s
+      timeout: 3s
+      retries: 20
+    logging: *service-logging
+    restart: unless-stopped
+  redis:
+    image: redis:8.6.6-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 4s
+      timeout: 3s
+      retries: 15
+    logging: *service-logging
+    restart: unless-stopped
+  api:
+    build:
+      context: ./server
+    environment:
+      DATABASE_URL: postgres://remotex:${POSTGRES_PASSWORD:?Run deploy/scripts/init-env.sh}@postgres:5432/remotex?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      STUN_URI: ${STUN_URI:-}
+      TURN_URI: ${TURN_URI:-}
+      TURN_SECRET: ${TURN_SECRET:-}
+      OPEN_REGISTRATION: ${OPEN_REGISTRATION:-false}
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    logging: *service-logging
+    restart: unless-stopped
+  edge:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.edge
+    network_mode: service:api
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set the HTTPS host in .env}
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    logging: *service-logging
+    restart: unless-stopped
+  coturn:
+    profiles: [turn]
+    image: coturn/coturn:4.7.0
+    command: ["-c", "/etc/remotex/turnserver.conf", "--external-ip=${TURN_EXTERNAL_IP:-127.0.0.1}", "--static-auth-secret=${TURN_SECRET:-}"]
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "49160-49200:49160-49200/udp"
+    volumes:
+      - ./deploy/turnserver.conf:/etc/remotex/turnserver.conf:ro
+    logging: *service-logging
+    restart: unless-stopped
+volumes:
+  pg-data:
+  caddy-data:
+  caddy-config:
+
+
+
+
+

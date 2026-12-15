@@ -1,0 +1,9 @@
+.env
+.git
+**/node_modules
+**/dist
+**/build
+client
+docs
+third_party
+

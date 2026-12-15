@@ -1,0 +1,253 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const presenceTTL = 45 * time.Second
+
+type devicePrincipal struct {
+	ID, Owner string
+	Hash      []byte
+}
+type deviceHandler func(http.ResponseWriter, *http.Request, devicePrincipal)
+
+func deviceIdentity(ctx context.Context, q queryer, hash []byte) (devicePrincipal, error) {
+	p := devicePrincipal{Hash: hash}
+	err := q.QueryRow(ctx, "SELECT d.id::text,d.owner_id::text FROM devices d JOIN device_credentials c ON c.device_id=d.id JOIN users u ON u.id=d.owner_id WHERE c.secret_hash=$1 AND d.enabled AND u.enabled", hash).Scan(&p.ID, &p.Owner)
+	return p, err
+}
+func (a *app) device(next deviceHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw := bearer(r)
+		if raw == "" {
+			fail(w, 401, "device_authentication_required")
+			return
+		}
+		p, err := deviceIdentity(r.Context(), a.db, digest(raw))
+		if absent(err) {
+			fail(w, 401, "device_authentication_required")
+			return
+		}
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		next(w, r, p)
+	}
+}
+
+type deviceView struct {
+	ID       string     `json:"id"`
+	Owner    string     `json:"owner_id"`
+	Name     string     `json:"name"`
+	OS       string     `json:"os"`
+	Version  string     `json:"version"`
+	Enabled  bool       `json:"enabled"`
+	Online   bool       `json:"online"`
+	LastSeen *time.Time `json:"last_seen"`
+}
+
+func (a *app) listDevices(ctx context.Context, sql string, args ...any) ([]deviceView, error) {
+	rows, err := a.db.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []deviceView{}
+	keys := []string{}
+	for rows.Next() {
+		var d deviceView
+		if err := rows.Scan(&d.ID, &d.Owner, &d.Name, &d.OS, &d.Version, &d.Enabled, &d.LastSeen); err != nil {
+			return nil, err
+		}
+		result = append(result, d)
+		keys = append(keys, "rx:online:"+d.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return result, nil
+	}
+	alive, err := a.cache.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	for i := range result {
+		result[i].Online = result[i].Enabled && alive[i] != nil
+	}
+	return result, nil
+}
+
+func (a *app) devices(w http.ResponseWriter, r *http.Request, p userPrincipal) {
+	source := r.URL.Query().Get("source")
+	if source != "" && !uuidPattern.MatchString(source) {
+		fail(w, 400, "invalid_device")
+		return
+	}
+	devices, err := a.listDevices(r.Context(),
+		"SELECT d.id::text,d.owner_id::text,d.name,d.os,d.version,d.enabled AND u.enabled,d.last_seen FROM devices d JOIN users u ON u.id=d.owner_id "+
+			"WHERE d.owner_id=$1 OR (d.enabled AND u.enabled AND EXISTS(SELECT 1 FROM device_authorizations g JOIN devices s ON s.id=g.source_id WHERE g.target_id=d.id AND s.id=NULLIF($2,'')::uuid AND s.owner_id=$1 AND s.enabled)) ORDER BY d.name,d.id LIMIT 500", p.ID, source)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	reply(w, 200, devices)
+}
+
+func (a *app) enroll(w http.ResponseWriter, r *http.Request, p userPrincipal) {
+	var in struct{ Name, OS, Version string }
+	if !read(w, r, &in) {
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || len(in.Name) > 100 || len(in.OS) > 80 || len(in.Version) > 40 || strings.ContainsAny(in.Name+in.OS+in.Version, "\x00\r\n") {
+		fail(w, 400, "invalid_device")
+		return
+	}
+	if !a.limit(w, r, "device-enroll:"+p.ID, 12, 3600) {
+		return
+	}
+	ctx := r.Context()
+	key := token()
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	err = tx.QueryRow(ctx, "INSERT INTO devices(owner_id,name,os,version) SELECT id,$2,$3,$4 FROM users WHERE id=$1 AND enabled AND (SELECT count(*) FROM devices WHERE owner_id=$1 AND enabled)<100 RETURNING id::text", p.ID, in.Name, in.OS, in.Version).Scan(&id)
+	if absent(err) {
+		fail(w, 409, "device_limit_or_account_disabled")
+		return
+	}
+	if err == nil {
+		_, err = tx.Exec(ctx, "INSERT INTO device_credentials(device_id,secret_hash) VALUES($1,$2)", id, digest(key))
+	}
+	if err == nil {
+		err = audit(ctx, tx, p.ID, "device.enrolled", id)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	reply(w, 201, map[string]string{"id": id, "credential": key})
+}
+
+func (a *app) heartbeat(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	ctx := r.Context()
+	if _, err := a.db.Exec(ctx, "UPDATE devices SET last_seen=now() WHERE id=$1 AND enabled", p.ID); err != nil {
+		internal(w, err)
+		return
+	}
+	if err := a.cache.Set(ctx, "rx:online:"+p.ID, "1", presenceTTL).Err(); err != nil {
+		internal(w, err)
+		return
+	}
+	reply(w, 200, map[string]string{"id": p.ID})
+}
+
+func (a *app) grant(w http.ResponseWriter, r *http.Request, p userPrincipal) {
+	target, source := r.PathValue("target"), r.PathValue("source")
+	if target == source || !uuidPattern.MatchString(target) || !uuidPattern.MatchString(source) {
+		fail(w, 400, "invalid_device")
+		return
+	}
+	ctx := r.Context()
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	var allowed bool
+	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id=d.owner_id WHERE d.id=$1 AND d.owner_id=$2 AND d.enabled AND u.enabled)", target, p.ID).Scan(&allowed)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if !allowed {
+		fail(w, 404, "device_not_found")
+		return
+	}
+	event := "device.authorization.granted"
+	if r.Method == "PUT" {
+		var exists bool
+		err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id=d.owner_id WHERE d.id=$1 AND d.enabled AND u.enabled)", source).Scan(&exists)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if !exists {
+			fail(w, 404, "device_not_found")
+			return
+		}
+		_, err = tx.Exec(ctx, "INSERT INTO device_authorizations(target_id,source_id) VALUES($1,$2) ON CONFLICT DO NOTHING", target, source)
+	} else {
+		event = "device.authorization.revoked"
+		_, err = tx.Exec(ctx, "DELETE FROM device_authorizations WHERE target_id=$1 AND source_id=$2", target, source)
+		if err == nil {
+			_, err = tx.Exec(ctx, "UPDATE connection_sessions SET state='ended',ended_at=now() WHERE target_id=$1 AND source_id=$2 AND state IN ('pending','approved')", target, source)
+		}
+	}
+	if err == nil {
+		err = audit(ctx, tx, p.ID, event, target+"/"+source)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *app) disableDevice(w http.ResponseWriter, r *http.Request, p userPrincipal) {
+	id := r.PathValue("id")
+	if !uuidPattern.MatchString(id) {
+		fail(w, 400, "invalid_device")
+		return
+	}
+	ctx := r.Context()
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, "UPDATE devices SET enabled=false WHERE id=$1 AND (owner_id=$2 OR $3::boolean) AND enabled", id, p.ID, p.Admin)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		fail(w, 404, "device_not_found")
+		return
+	}
+	if _, err = tx.Exec(ctx, "DELETE FROM device_credentials WHERE device_id=$1", id); err == nil {
+		_, err = tx.Exec(ctx, "DELETE FROM device_authorizations WHERE source_id=$1 OR target_id=$1", id)
+	}
+	if err == nil {
+		_, err = tx.Exec(ctx, "UPDATE connection_sessions SET state='ended',ended_at=now() WHERE (source_id=$1 OR target_id=$1) AND state IN ('pending','approved')", id)
+	}
+	if err == nil {
+		err = audit(ctx, tx, p.ID, "device.disabled", id)
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}

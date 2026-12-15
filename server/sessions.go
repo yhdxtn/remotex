@@ -1,0 +1,270 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5"
+)
+
+func noRows(w http.ResponseWriter, err error, code string) bool {
+	if absent(err) {
+		fail(w, 409, code)
+		return true
+	}
+	if err != nil {
+		internal(w, err)
+		return true
+	}
+	return false
+}
+
+func (a *app) requestConnection(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	var in struct{ Target string }
+	if !read(w, r, &in) {
+		return
+	}
+	if !uuidPattern.MatchString(in.Target) || in.Target == p.ID {
+		fail(w, 400, "invalid_target")
+		return
+	}
+	if !a.limit(w, r, "session:"+p.ID, 20, 60) {
+		return
+	}
+	ctx := r.Context()
+	n, err := a.cache.Exists(ctx, "rx:online:"+in.Target).Result()
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err = deviceIdentity(ctx, tx, p.Hash); noRows(w, err, "device_disabled") {
+		return
+	}
+	var allowed bool
+	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM device_authorizations g JOIN devices d ON d.id=g.target_id JOIN users u ON u.id=d.owner_id WHERE g.source_id=$1 AND g.target_id=$2 AND d.enabled AND u.enabled)", p.ID, in.Target).Scan(&allowed)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if !allowed {
+		fail(w, 403, "device_grant_required")
+		return
+	}
+	if n == 0 {
+		fail(w, 409, "target_offline")
+		return
+	}
+	if _, err = tx.Exec(ctx, "UPDATE connection_sessions SET state='ended',ended_at=expires_at WHERE expires_at<=now() AND source_id=$1 AND target_id=$2 AND state IN ('pending','approved')", p.ID, in.Target); err != nil {
+		internal(w, err)
+		return
+	}
+	var id string
+	err = tx.QueryRow(ctx, "INSERT INTO connection_sessions(source_id,target_id,state,expires_at) VALUES($1,$2,'pending',now()+interval '90 seconds') ON CONFLICT DO NOTHING RETURNING id::text", p.ID, in.Target).Scan(&id)
+	if noRows(w, err, "request_already_open") {
+		return
+	}
+	if err = audit(ctx, tx, p.Owner, "connection.requested", id); err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	reply(w, 201, map[string]string{"id": id, "state": "pending"})
+}
+
+func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	id := r.PathValue("id")
+	if !uuidPattern.MatchString(id) {
+		fail(w, 400, "invalid_connection")
+		return
+	}
+	var in struct{ State string }
+	if !read(w, r, &in) {
+		return
+	}
+	if in.State != "approved" && in.State != "denied" && in.State != "ended" {
+		fail(w, 400, "invalid_state")
+		return
+	}
+	ctx := r.Context()
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err = deviceIdentity(ctx, tx, p.Hash); noRows(w, err, "device_disabled") {
+		return
+	}
+	tag, err := tx.Exec(ctx, "UPDATE connection_sessions SET state=$3, expires_at=CASE WHEN $3='approved' THEN now()+interval '15 minutes' ELSE expires_at END, ended_at=CASE WHEN $3='approved' THEN NULL ELSE now() END "+
+		"WHERE id=$1 AND expires_at>now() AND (($3='ended' AND state IN ('pending','approved') AND (source_id=$2 OR target_id=$2)) OR ($3 IN ('approved','denied') AND state='pending' AND target_id=$2 AND EXISTS(SELECT 1 FROM device_authorizations g WHERE g.source_id=connection_sessions.source_id AND g.target_id=connection_sessions.target_id)))", id, p.ID, in.State)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		fail(w, 409, "transition_unavailable")
+		return
+	}
+	if err = audit(ctx, tx, p.Owner, "connection."+in.State, id); err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+const visibleSessions = "SELECT id,source_id,target_id,CASE WHEN expires_at<=now() AND state IN ('pending','approved') THEN 'expired' ELSE state END AS state,created_at,expires_at,coalesce(ended_at,CASE WHEN expires_at<=now() THEN expires_at END) AS ended_at FROM connection_sessions"
+const jsonList = "SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb) FROM ("
+
+func (a *app) sessionSnapshot(ctx context.Context, p devicePrincipal) (json.RawMessage, error) {
+	var result json.RawMessage
+	err := a.db.QueryRow(ctx, jsonList+visibleSessions+" WHERE source_id=$1 OR target_id=$1 ORDER BY created_at DESC LIMIT 80) t", p.ID).Scan(&result)
+	return result, err
+}
+
+// HTTP is useful for initial state and clients reconnecting after sleep.
+func (a *app) events(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	data, err := a.sessionSnapshot(r.Context(), p)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	reply(w, 200, data)
+}
+func (a *app) watch(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	if !a.limit(w, r, "watch:"+p.ID, 12, 60) {
+		return
+	}
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	ctx = ws.CloseRead(ctx)
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	var previous string
+	for {
+		if _, err = deviceIdentity(ctx, a.db, p.Hash); err != nil {
+			_ = ws.Close(websocket.StatusPolicyViolation, "device unavailable")
+			return
+		}
+		data, err := a.sessionSnapshot(ctx, p)
+		if err != nil {
+			return
+		}
+		current := string(data)
+		if current != previous {
+			if err := ws.Write(ctx, websocket.MessageText, data); err != nil {
+				return
+			}
+			previous = current
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (a *app) approvedSession(w http.ResponseWriter, r *http.Request, p devicePrincipal) (pgx.Tx, string) {
+	id := r.PathValue("id")
+	if !uuidPattern.MatchString(id) {
+		fail(w, 400, "invalid_connection")
+		return nil, ""
+	}
+	ctx := r.Context()
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return nil, ""
+	}
+	if _, err = deviceIdentity(ctx, tx, p.Hash); noRows(w, err, "device_disabled") {
+		_ = tx.Rollback(ctx)
+		return nil, ""
+	}
+	var allowed bool
+	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM connection_sessions WHERE id=$1 AND (source_id=$2 OR target_id=$2) AND state='approved' AND expires_at>now())", id, p.ID).Scan(&allowed)
+	if err != nil || !allowed {
+		_ = tx.Rollback(ctx)
+		if err != nil {
+			internal(w, err)
+		} else {
+			fail(w, 403, "session_not_approved")
+		}
+		return nil, ""
+	}
+	return tx, id
+}
+
+func (a *app) postSignal(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	var in struct{ Type, Value string }
+	if !read(w, r, &in) {
+		return
+	}
+	if (in.Type != "offer" && in.Type != "answer" && in.Type != "candidate") || len(in.Value) < 1 || len(in.Value) > 4096 {
+		fail(w, 400, "invalid_signal")
+		return
+	}
+	tx, id := a.approvedSession(w, r, p)
+	if tx == nil {
+		return
+	}
+	ctx := r.Context()
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, "INSERT INTO signaling_messages(session_id,sender_id,payload) SELECT $1,$2,jsonb_build_object('type',$3::text,'value',$4::text) WHERE (SELECT count(*) FROM signaling_messages WHERE session_id=$1 AND sender_id=$2)<128", id, p.ID, in.Type, in.Value)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		fail(w, 429, "signal_limit")
+		return
+	}
+	if err = tx.Commit(ctx); err != nil {
+		internal(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+func (a *app) getSignals(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	var after int64
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			fail(w, 400, "invalid_cursor")
+			return
+		}
+		after = parsed
+	}
+	tx, id := a.approvedSession(w, r, p)
+	if tx == nil {
+		return
+	}
+	ctx := r.Context()
+	defer tx.Rollback(ctx)
+	var messages json.RawMessage
+	err := tx.QueryRow(ctx, jsonList+"SELECT id,sender_id,payload FROM signaling_messages WHERE session_id=$1 AND sender_id<>$2 AND id>$3 ORDER BY id LIMIT 128) t", id, p.ID, after).Scan(&messages)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	reply(w, 200, messages)
+}

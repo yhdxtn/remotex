@@ -1,0 +1,7 @@
+FFmpeg	https://github.com/FFmpeg/FFmpeg/tree/74e4393595cf2b5857f0da925c4e0dd74ea306e5
+SDL	https://github.com/libsdl-org/SDL/tree/a3788bf74a279e1f82fc38cec8c8fccbbf248a5c
+sdl2-compat	https://github.com/libsdl-org/sdl2-compat/tree/405a13b6aadf11cb440a9df49d18ee6cb8a87bd7
+opus	https://github.com/xiph/opus/tree/22244de5a79bd1d6d623c32e72bf1954b56235be
+openssl	https://github.com/openssl/openssl/tree/938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+dav1d	https://github.com/videolan/dav1d/tree/6c7bee685677fd997a431302be4fea8ea4017606
+libexpat	https://github.com/libexpat/libexpat/tree/bbdb35e85b68284cb20ad8876c56e9b80175babb

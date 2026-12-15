@@ -1,0 +1,64 @@
+name: remotex
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "8m", max-file: "3"}
+services:
+  postgres:
+    <<: *common
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: remotex
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?}
+      REMOTEX_DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      TZ: UTC
+    volumes:
+      - pg-data:/var/lib/postgresql
+      - ./init-database.sql:/docker-entrypoint-initdb.d/10-remotex.sql:ro
+    healthcheck:
+      test: ["CMD","pg_isready","-h","127.0.0.1","-U","remotex","-d","remotex"]
+      interval: 4s
+      retries: 20
+      timeout: 3s
+  redis:
+    <<: *common
+    image: redis:8.6.6-alpine
+    command: ["redis-server","--save","","--appendonly","no","--maxmemory","64mb","--maxmemory-policy","noeviction"]
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 4s
+      timeout: 3s
+      retries: 20
+  api:
+    <<: *common
+    image: remotex-api:0.2.0
+    build:
+      context: .
+      dockerfile: Dockerfile.binary
+    environment:
+      DATABASE_URL: postgres://remotex:${POSTGRES_PASSWORD:?}@postgres:5432/remotex?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      OPEN_REGISTRATION: ${OPEN_REGISTRATION:-false}
+      LISTEN_ADDR: "0.0.0.0:8080"
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:-}
+      TURN_SECRET: ${TURN_SECRET:?}
+      STUN_URI: stun:remotex.astrogate.online:53479
+      TURN_URI: turn:remotex.astrogate.online:53479?transport=tcp
+      GOMEMLIMIT: 300MiB
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    ports: ["127.0.0.1:55812:8080"]
+    read_only: true
+    security_opt: [no-new-privileges:true]
+  coturn:
+    <<: *common
+    image: coturn/coturn:4.7.0
+    network_mode: host
+    volumes: ["./turnserver.conf:/etc/remotex/turnserver.conf:ro"]
+    command: ["-c","/etc/remotex/turnserver.conf","--listening-port=53479","--listening-ip=${TURN_INTERNAL_IP:?}","--relay-ip=${TURN_INTERNAL_IP:?}","--external-ip=${TURN_EXTERNAL_IP:?}/${TURN_INTERNAL_IP:?}","--static-auth-secret=${TURN_SECRET:?}"]
+volumes:
+  pg-data:
+

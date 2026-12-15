@@ -1,0 +1,42 @@
+:root{font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif;color:#182537;background:#f2f5f8;font-synthesis:none;--el-color-primary:#087c72}
+*{box-sizing:border-box}
+body{margin:0}
+button{font:inherit}
+.login-shell{min-height:100vh;display:grid;place-items:center;padding:28px;background:linear-gradient(145deg,#0d2331 0%,#123748 52%,#145850 100%)}
+.login-panel{width:min(410px,100%);border-radius:16px;background:white;padding:36px 40px;box-shadow:0 26px 65px #06162265}
+.brand{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:750;letter-spacing:-.5px}
+.mark{display:grid;place-items:center;width:33px;height:33px;border-radius:9px;background:#087c72;color:white;font-size:18px}
+h1{font-size:31px;margin:4px 0 0;line-height:1.25}
+.login-panel h1{margin:29px 0 24px}
+.sign-in{width:100%;margin-top:6px}
+.error{color:#9e2524;background:#fff0ee;padding:12px 14px;border-radius:7px;overflow-wrap:anywhere}
+.layout{display:grid;grid-template-columns:214px minmax(0,1fr);min-height:100vh}
+aside{background:#122736;color:#e0edf0;display:flex;flex-direction:column;gap:28px;padding:23px 14px 16px}
+aside .brand{padding:0 12px}
+nav{display:grid;gap:5px}
+nav button,.identity button{border:0;background:none;color:#c5d3dc;cursor:pointer;text-align:left;padding:11px 13px;border-radius:8px}
+nav button:hover,.identity button:hover{background:#1b3948;color:white}
+nav button.active{background:#174b4b;color:#e7fffa}
+.identity{margin-top:auto;border-top:1px solid #34505c;padding-top:14px;display:grid;gap:4px}
+.identity span{padding:0 13px;overflow-wrap:anywhere;font-size:13px}
+.workspace{min-width:0;padding:29px clamp(18px,3vw,48px)}
+header,.tools,.table-head,.health{display:flex;align-items:center;gap:12px}
+header,.table-head{justify-content:space-between}
+.caption{font-size:13px;color:#536372}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:24px}
+.cards article,.health,.table-panel{background:#fff;border:1px solid #dfe7ee;border-radius:11px}
+.cards article{padding:17px 19px}
+.cards p{margin:0 0 10px;color:#536372;font-size:13px}
+.cards strong{font-size:30px;font-weight:740;font-variant-numeric:tabular-nums}
+.health{margin:14px 0;padding:12px 16px;font-size:14px;flex-wrap:wrap}
+.dot{width:9px;height:9px;border-radius:50%;background:#c14f49}
+.dot.ok{background:#087c72}
+.health .caption{margin-left:auto}
+.table-panel{overflow:hidden;margin-top:20px;padding:0 16px 9px}
+.table-head{min-height:63px;flex-wrap:wrap;padding:9px 2px}
+.table-head h2{font-size:17px;margin:0}
+.table-head .el-input{width:245px;max-width:100%}
+small{display:block;color:#536372;overflow-wrap:anywhere}
+@media(max-width:900px){.layout{grid-template-columns:160px minmax(0,1fr)}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:580px){.layout{display:block}aside{gap:11px}nav{display:flex;flex-wrap:wrap}.identity{display:flex;align-items:center}.workspace{padding:20px 12px}.tools .caption{display:none}}
+

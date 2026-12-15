@@ -1,0 +1,5 @@
+FROM scratch
+COPY --chmod=755 remotex-api /remotex
+USER 10001
+ENTRYPOINT ["/remotex"]
+
