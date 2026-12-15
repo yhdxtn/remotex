@@ -56,6 +56,7 @@ upnp = disabled
 lan_encryption_mode = 2
 wan_encryption_mode = 2
 nvenc_opengl_vulkan_on_dxgi = disabled
+install_steam_audio_drivers = disabled
 system_tray = disabled
 gamepad = disabled
 `

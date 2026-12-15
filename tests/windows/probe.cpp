@@ -86,7 +86,12 @@ int main(int argc,char**argv){
     const auto origin=QString("https://remotex.astrogate.online");
     QString email=data["email"].toString();
     const auto profile="profiles/"+QString::fromLatin1(QCryptographicHash::hash(origin.toUtf8()+'\n'+email.toUtf8(),QCryptographicHash::Sha256).toHex());
+#ifdef RX_PORTABLE
+    if(!portable::writable())return 7;
+    QSettings settings(portable::config(),QSettings::IniFormat);
+#else
     QSettings settings;
+#endif
     settings.setValue(profile+"/device",protectSecret(data["credential"].toString().toLatin1()));
     settings.setValue("remember",false);
     Window w;

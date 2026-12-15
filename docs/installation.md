@@ -46,7 +46,20 @@ curl --request POST 'https://remotex.astrogate.online/api/auth/register' \
 
 account.json 的字段为 email、password。该文件包含密码，限制文件权限，注册完成后清理；桌面客户端输入密码登录。可在注册完成后关闭公开注册。联系服务器管理员管理新账号。
 
-## Windows
+## Windows 便携包
+
+下载 Windows x64 便携 ZIP，解压到可写目录，双击 RemoteX-Portable 下的 RemoteX.exe。App 与入口程序须放在一起，无需安装服务、驱动或系统级 VC++ 运行库。使用同一份干净 ZIP 分别解压到两台机器。已经使用过的 Data 目录内含受当前用户保护的设备凭据，不应与他人共享。详见[使用说明](portable.md)。
+
+便携版使用与 MSI 相同的编译环境，跳过 WiX。需具备 Visual Studio 许可并安装 x64 VC143 可再发行组件。在 VS 2022 x64 开发终端中使用 PowerShell 7 构建。若未设置 VCToolsRedistDir，可使用 -CrtDirectory 指定 VC/Redist/MSVC/版本号/x64/Microsoft.VC143.CRT。请为新构建提供尚不存在的输出文件名。
+
+~~~powershell
+pwsh -File client/package-windows.ps1 -Portable -QtPrefix D:/Qt/6.8.3/msvc2022_64 -WorkingDirectory D:/rx-build -OutputFile D:/RemoteX-Portable.zip
+pwsh -File client/test-portable.ps1 -Package D:/RemoteX-Portable.zip -WorkingDirectory D:/rx-test
+~~~
+
+脚本从新目录打包，检查核心 DLL 和入口，排除测试配置和本机凭据，在带中文与空格的目录中解压并自检。默认不改动当前用户的网页关联。便携版与 MSI 版独立保存设备身份与信任，首次使用时需要在目标电脑上信任新的控制端 ID。
+
+## Windows MSI
 
 客户端在 Windows 11 x64 上构建，目标为 Windows 10/11 x64。构建用 Qt 6.8.3 MSVC 2022 x64、Visual Studio 2022 C++ Desktop 工具链、CMake 3.25+、Ninja、PowerShell 7、Go 1.26.12 和 WiX 4。终端需继承 MSVC x64 开发环境。打包脚本自动下载并校验固定版本的 Moonlight 依赖和 Sunshine。也可用 -NativeArchive 和 -SunshineArchive 传入已下载的对应 ZIP。
 
@@ -58,9 +71,9 @@ pwsh -File client/package-windows.ps1 -QtPrefix D:/Qt/6.8.3/msvc2022_64 -Working
 
 ## 设备共享、审批和文件
 
-1. 两端安装新版 MSI 并登录。首次登录为当前系统用户注册设备。设备列表支持按名称或 ID 搜索、复制完整 ID。
+1. 两端分别解压便携版或安装新版 MSI 并登录。首次登录为当前系统用户注册设备。设备列表支持按名称或 ID 搜索、复制完整 ID。
 2. 在被控端选中来源设备，点「信任设备」并核对 ID。跨账号时可在被控端选中本机、点「信任设备」后粘贴控制端的设备 ID。信任后，允许该控制端直接收看当前桌面、收听声音和操作键鼠。两端都要保持登录。
-3. 控制端双击目标设备或选中后点击「连接桌面」。已信任的请求自动通过。原有的「逐次授权」模式仍须对方同意。也可以在管理员网页点「设备管理 → 连接」，需本机安装新版 MSI 并登录与网页相同、已被目标设备授权的账号。浏览器可能提示允许启动客户端。Windows 的协议关联由安装程序写入当前用户，不会在仅解压时自动注册。连接票据 45 秒内有效且只能使用一次。红色共享条可随时停止，撤销请用「查看授权」或网页「授权管理」。
+3. 控制端双击目标设备或选中后点击「连接桌面」。已信任的请求自动通过。原有的「逐次授权」模式仍须对方同意。也可以在管理员网页点「设备管理 → 连接」，需本机安装新版 MSI 或在便携版开启「网页唤起」，并登录与网页相同、已被目标设备授权的账号。浏览器可能提示允许启动客户端。便携版仅在手动启用后为当前用户注册协议，不覆盖已有的 remotex 关联。连接票据 45 秒内有效且只能使用一次。红色共享条可随时停止，撤销请用「查看授权」或网页「授权管理」。
 4. 任一方选中这条已批准请求并打开「文件传输」，主动选择本地文件发送。另一方刷新文件列表并选择保存在本机的位置。传输经过 HTTPS 服务端。单文件上限 512 MiB，每条批准窗口最长 15 分钟。中断后可使用同一任务和同一原始文件继续上传。
 5. 目标设备撤销授权后，已有会话的后续信令和文件请求会停止。账号禁用和设备注销可以在后台完成。
 

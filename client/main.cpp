@@ -32,6 +32,9 @@
 #include <QVBoxLayout>
 #include <QCheckBox>
 #include <functional>
+#ifdef RX_PORTABLE
+#include "portable.h"
+#endif
 
 class Window final : public QWidget {
 public:
@@ -42,7 +45,30 @@ public:
         auto *layout = new QVBoxLayout(this);
         auto *title = new QLabel("RemoteX");
         title->setStyleSheet("font-size: 26px; font-weight: 700; color: #17675f; padding: 9px;");
+#ifdef RX_PORTABLE
+        setWindowTitle("RemoteX · 便携版");
+        title->setText("RemoteX  ·  便携版");
+        auto *bar=new QHBoxLayout;
+        bar->addWidget(title,1);
+        addButton(bar,"网页唤起",[this]{
+            QSettings classes("HKEY_CURRENT_USER\\Software\\Classes",QSettings::NativeFormat);
+            const bool enable=!portable::owned(classes);
+            if(enable && (classes.childGroups().contains("remotex",Qt::CaseInsensitive) ||
+                    QSettings("HKEY_CLASSES_ROOT\\remotex",QSettings::NativeFormat).contains("shell/open/command/Default"))){
+                QMessageBox::information(this,"网页唤起","已有应用关联 remotex 链接，便携版不会覆盖。可直接在设备列表中连接。");
+                return;
+            }
+            if(QMessageBox::question(this,"网页唤起",enable?
+                "允许网页打开这份便携版？将为当前 Windows 用户注册 remotex 链接。仅在可信的固定目录启用。移动或删除前，请再次点击此按钮解除关联。":
+                "解除这份便携版的网页关联？仍可在设备列表连接。",
+                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
+            status.setText(portable::updateProtocol(classes,enable)?
+                (enable?"已开启网页唤起":"已解除网页唤起"):"关联设置失败，请检查权限或已有的关联");
+        });
+        layout->addLayout(bar);
+#else
         layout->addWidget(title);
+#endif
         auto *banner=new QPushButton("本机已授权共享桌面、声音和键鼠    ·    点击立即停止共享",this);
         banner->setStyleSheet("background:#a92b23;color:white;font-weight:bold;padding:10px;");
         banner->hide();
@@ -82,7 +108,11 @@ private:
     QString waiting,ticket;
     bool accepting=false;
     QNetworkAccessManager network;
+#ifdef RX_PORTABLE
+    QSettings settings{portable::config(),QSettings::IniFormat};
+#else
     QSettings settings;
+#endif
     QElapsedTimer lastRefresh, lastHeartbeat;
     QTimer timer;
     QUrl origin;
@@ -671,11 +701,23 @@ int main(int argc, char **argv)
     application.setOrganizationName("RemoteX");
     application.setApplicationName("RemoteX");
     if (application.arguments().contains("--self-test")) {
+#ifdef RX_PORTABLE
+        if(!portable::testSettings() || !QFileInfo::exists(application.applicationDirPath()+"/sunshine/sunshine.exe")
+            || !QFileInfo::exists(application.applicationDirPath()+"/rxlink.exe"))return 4;
+#endif
         const QByteArray input = "RemoteX DPAPI integration";
         const auto output=protectSecret(input);
         return output.isEmpty() || output==input || unprotectSecret(output)!=input || !QSslSocket::supportsSsl();
     }
-    const auto pipeName=QStringLiteral("RemoteX-")+QString::fromLatin1(QCryptographicHash::hash(QDir::homePath().toUtf8(),QCryptographicHash::Sha256).toHex().left(24));
+    auto identity=QDir::homePath().toUtf8();
+#ifdef RX_PORTABLE
+    if(!portable::writable()){
+        QMessageBox::critical(nullptr,"RemoteX","无法写入便携版 Data 目录，请完整解压到可写文件夹后重试。");
+        return 5;
+    }
+    identity+='\n'+portable::config().toLower().toUtf8();
+#endif
+    const auto pipeName=QStringLiteral("RemoteX-")+QString::fromLatin1(QCryptographicHash::hash(identity,QCryptographicHash::Sha256).toHex().left(24));
     const auto url=application.arguments().value(1);
     QLocalServer server;
     server.setSocketOptions(QLocalServer::UserAccessOption);

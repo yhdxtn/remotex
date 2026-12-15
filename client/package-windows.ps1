@@ -5,7 +5,9 @@ param(
     [string]$Wix = 'wix',
     [string]$Ninja = 'ninja',
     [string]$NativeArchive,
-    [string]$SunshineArchive
+    [string]$SunshineArchive,
+    [switch]$Portable,
+    [string]$CrtDirectory
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -33,14 +35,27 @@ $native = Expand-Verified native $NativeArchive 'https://github.com/moonlight-st
 $engine = Expand-Verified host $SunshineArchive 'https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-lite.zip' '233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b'
 $engine = (Get-ChildItem -LiteralPath $engine -Recurse -File -Filter sunshine.exe | Select-Object -First 1).DirectoryName
 $native = (Get-ChildItem -LiteralPath $native -Recurse -File -Filter libcrypto.lib | Select-Object -First 1).Directory.Parent.Parent.FullName
-$build = Join-Path $workspace build
+$build = Join-Path $workspace $(if ($Portable) { 'portable-build' } else { 'build' })
+$portableMode = if ($Portable) { 'ON' } else { 'OFF' }
 $stage = Join-Path $workspace ("stage-" + [guid]::NewGuid().ToString("N"))
 $ninjaPath = (Get-Command $Ninja -CommandType Application -ErrorAction Stop).Source
 Invoke-Checked cmake @('-S', $PSScriptRoot, '-B', $build, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninjaPath",
-    "-DCMAKE_PREFIX_PATH=$qt", "-DNATIVE=$native", '-DRX_WINDOWS_PROBE=OFF', '-DCMAKE_BUILD_TYPE=Release')
+    "-DCMAKE_PREFIX_PATH=$qt", "-DNATIVE=$native", "-DRX_PORTABLE=$portableMode", '-DRX_WINDOWS_PROBE=OFF', '-DCMAKE_BUILD_TYPE=Release')
 Invoke-Checked cmake @('--build', $build,'--parallel','6')
 Invoke-Checked cmake @('--install', $build, '--prefix', $stage)
-Copy-Item -LiteralPath $engine -Destination (Join-Path $stage bin/sunshine) -Recurse
+if ($Portable) {
+    if ([IO.Path]::GetExtension($OutputFile) -ne '.zip') { throw 'Portable output must end in .zip' }
+    if (!$CrtDirectory) { $CrtDirectory = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT' }
+    foreach ($name in @('msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','vcruntime140.dll','vcruntime140_1.dll')) {
+        Copy-Item -LiteralPath (Join-Path $CrtDirectory $name) -Destination (Join-Path $stage bin)
+    }
+    $hostDir = New-Item -ItemType Directory -Path (Join-Path $stage bin/sunshine)
+    foreach ($name in @('sunshine.exe','zlib1.dll','assets')) {
+        Copy-Item -LiteralPath (Join-Path $engine $name) -Destination $hostDir.FullName -Recurse
+    }
+} else {
+    Copy-Item -LiteralPath $engine -Destination (Join-Path $stage bin/sunshine) -Recurse
+}
 Push-Location (Join-Path $root server)
 try {
     Invoke-Checked go @('build','-trimpath','-ldflags','-s -w','-o',(Join-Path $stage bin/rxlink.exe),'./cmd/rxlink')
@@ -54,6 +69,21 @@ Copy-Item (Join-Path $root docs/licensing.md) $stage
 Copy-Item (Join-Path $root third_party/licenses) (Join-Path $stage Licenses) -Recurse
 Copy-Item (Join-Path $root third_party/dependencies/go) (Join-Path $stage Licenses/go) -Recurse
 Copy-Item (Join-Path $root third_party/dependencies/go.json) (Join-Path $stage Licenses)
+
+if ($Portable) {
+    $bundle = Join-Path $workspace ("zip-" + [guid]::NewGuid().ToString('N').Substring(0,8))
+    $portableRoot = Join-Path $bundle 'RemoteX-Portable'
+    $app = (New-Item -ItemType Directory -Path (Join-Path $portableRoot App) -Force).FullName
+    Copy-Item -LiteralPath (Join-Path $stage PortableLauncher.exe) -Destination (Join-Path $portableRoot RemoteX.exe)
+    foreach ($item in @('bin','plugins','Licenses','LICENSE.txt','licensing.md')) {
+        Copy-Item -LiteralPath (Join-Path $stage $item) -Destination $app -Recurse
+    }
+    Copy-Item -LiteralPath (Join-Path $root docs/portable.md) -Destination (Join-Path $portableRoot '使用说明.txt')
+    $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
+    [IO.Compression.ZipFile]::CreateFromDirectory($bundle,$out)
+    & (Join-Path $PSScriptRoot test-portable.ps1) -Package $out -WorkingDirectory $workspace
+    return
+}
 
 $settings = [System.Xml.XmlWriterSettings]::new()
 $settings.Indent = $true

@@ -1,0 +1,19 @@
+start
+14:12:03 click viewer
+14:12:05 等待目标设备同意桌面、键鼠与音频共享…
+14:12:10 正在协商安全连接…
+14:12:38 P2P · 正在启动桌面串流
+14:12:41 test pattern matched
+14:12:42 1280x720 frames=1 audio=0 peak=0 SDL_consumed=0
+14:12:43 1280x720 frames=6 audio=136080 peak=1917 SDL_consumed=34800
+14:12:44 1280x720 frames=21 audio=181200 peak=1917 SDL_consumed=79920
+14:12:44 1280x720 frames=24 audio=190800 peak=1917 SDL_consumed=89520
+14:12:45 1280x720 frames=39 audio=235440 peak=1917 SDL_consumed=134160
+14:12:46 1280x720 frames=43 audio=256560 peak=2073 SDL_consumed=151680
+14:12:47 1280x720 frames=57 audio=309840 peak=2107 SDL_consumed=195840
+14:12:47 1280x720 frames=60 audio=318960 peak=2107 SDL_consumed=204960
+14:12:48 1280x720 frames=73 audio=359280 peak=2107 SDL_consumed=244320
+14:12:49 1280x720 frames=86 audio=399600 peak=2107 SDL_consumed=284160
+14:12:50 ending
+14:12:52 已结束远程连接
+14:12:52 closed
