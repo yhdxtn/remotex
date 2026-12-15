@@ -1,4 +1,4 @@
-# RemoteX 0.3.0 · Windows 与 Vue 管理后台
+# RemoteX 0.3.1 · Windows 与 Vue 管理后台
 
 [管理后台](https://remotex.astrogate.online) 支持个人账号与登录会话管理、新建用户、调整角色、重置密码、用户下线、设备重命名、暂停或恢复、注销、授权撤销和查看当前连接。管理员可管理资源。远程桌面访问仍由目标设备主人决定。
 

@@ -117,7 +117,7 @@ private:
     QTimer timer;
     QUrl origin;
     QStackedWidget pages;
-    QLabel status, identity;
+    QLabel status, identity, loginFeedback;
     QLineEdit *server = nullptr, *email = nullptr, *password = nullptr, *search = nullptr;
     QCheckBox *remember = nullptr;
     QPushButton *loginButton = nullptr;
@@ -131,21 +131,41 @@ private:
     void makeLogin()
     {
         auto *page = new QWidget;
-        auto *layout = new QFormLayout(page);
-        layout->setContentsMargins(38, 35, 38, 35);
+        auto *box = new QVBoxLayout(page);
+        auto *form = new QWidget(page);
+        form->setMaximumWidth(520);
+        auto *layout = new QFormLayout(form);
+        layout->setRowWrapPolicy(QFormLayout::WrapAllRows);
+        layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        layout->setVerticalSpacing(9);
+        box->addWidget(form);
+        box->addStretch();
+        form->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         server = new QLineEdit(settings.value("server", "https://remotex.astrogate.online").toString());
         server->setPlaceholderText("https://remotex.astrogate.online");
         email = new QLineEdit(settings.value("email").toString());
+        email->setPlaceholderText("数字账号直接输入数字，或填写注册邮箱");
         password = new QLineEdit;
         password->setEchoMode(QLineEdit::Password);
         remember = new QCheckBox("在此 Windows 账号下保存登录会话");
         remember->setChecked(settings.value("remember", false).toBool());
         loginButton = new QPushButton("登录");
+        loginButton->setMinimumHeight(38);
+        loginButton->setStyleSheet("QPushButton{background:#17675f;color:white;font-weight:600;border-radius:5px;}"
+                                   "QPushButton:pressed{background:#0e4944;}QPushButton:disabled{background:#54716f;}");
+        for (auto *field : {server, email, password})
+            field->setMinimumHeight(32);
+        loginFeedback.setTextFormat(Qt::PlainText);
+        loginFeedback.setWordWrap(true);
+        loginFeedback.setMinimumHeight(38);
         layout->addRow("平台地址", server);
         layout->addRow("账号或邮箱", email);
         layout->addRow("密码", password);
         layout->addRow(remember);
         layout->addRow(loginButton);
+        layout->addRow(&loginFeedback);
+        (email->text().isEmpty() ? email : password)->setFocus();
+        connect(email, &QLineEdit::returnPressed, this, [this] { password->setFocus(); });
         connect(loginButton, &QPushButton::clicked, this, [this] { signIn(false); });
         connect(password, &QLineEdit::returnPressed, this, [this] { signIn(false); });
         pages.addWidget(page);
@@ -240,9 +260,14 @@ private:
             req.setRawHeader("Authorization", "Bearer " + credential);
         auto *reply = network.sendCustomRequest(req, method, QJsonDocument(body).toJson(QJsonDocument::Compact));
         const int current = generation;
+        QTimer::singleShot(12000, reply, [reply] {
+            if (!reply->isFinished())
+                reply->abort();
+        });
         connect(reply, &QNetworkReply::finished, this, [this, reply, current, completed = std::move(completed)] {
-            const auto document = QJsonDocument::fromJson(reply->readAll());
-            const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const auto document = reply->isReadable() ? QJsonDocument::fromJson(reply->readAll()) : QJsonDocument{};
+            const int code = reply->error() == QNetworkReply::OperationCanceledError ? 0
+                : reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             reply->deleteLater();
             if (current == generation)
                 completed(code, document);
@@ -266,6 +291,24 @@ private:
                                  : errors.value(key, QString("请求失败（HTTP %1）").arg(code)));
     }
 
+    void loginNotice(const QString &text, bool error = true)
+    {
+        loginFeedback.setStyleSheet(error
+            ? "background:#fff0ec;color:#9c281c;padding:8px;border-radius:4px;"
+            : "background:#e5f6f0;color:#11594d;padding:8px;border-radius:4px;");
+        loginFeedback.setText(text);
+    }
+
+    void setLoginPending(bool pending)
+    {
+        working = pending;
+        for (auto *field : {server, email, password})
+            field->setReadOnly(pending);
+        remember->setEnabled(!pending);
+        loginButton->setEnabled(!pending);
+        loginButton->setText(pending ? "正在登录…" : "登录");
+    }
+
     void signIn(bool automatic)
     {
         if (working)
@@ -274,32 +317,57 @@ private:
         if (!origin.isValid() || origin.scheme() != "https" || origin.host().isEmpty() ||
             !origin.userInfo().isEmpty() || origin.hasQuery() || origin.hasFragment() ||
             (!origin.path().isEmpty() && origin.path() != "/")) {
-            status.setText("请输入平台的 HTTPS 地址");
+            loginNotice("请输入有效的 HTTPS 平台地址，例如 https://remotex.astrogate.online");
+            server->setFocus();
             return;
         }
         const auto account = email->text().trimmed().toLower();
+        if (account.isEmpty() || (!automatic && password->text().isEmpty())) {
+            loginNotice(account.isEmpty() ? "请输入账号或邮箱" : "请输入密码");
+            (account.isEmpty() ? email : password)->setFocus();
+            return;
+        }
         origin.setPath({});
         const auto identityBytes = origin.toEncoded() + '\n' + account.toUtf8();
         profile = "profiles/" + QString::fromLatin1(QCryptographicHash::hash(identityBytes, QCryptographicHash::Sha256).toHex());
         auto saved = unprotectSecret(settings.value(profile + "/refresh").toByteArray());
         if (automatic && saved.isEmpty())
             return;
-        working = true;
-        loginButton->setEnabled(false);
+        status.clear();
+        setLoginPending(true);
+        loginNotice(automatic ? "正在恢复登录会话…" : "正在验证账号和密码…", false);
         const QJsonObject body = automatic
           ? QJsonObject{{"refresh_token", QString::fromLatin1(saved)}}
           : QJsonObject{{"email", account}, {"password", password->text()}};
-        password->clear();
         request("POST", automatic ? "/auth/refresh" : "/auth/login", {}, body,
                 [this, automatic](int code, const QJsonDocument &data) {
-            working = false;
-            loginButton->setEnabled(true);
-            if (code != 200) {
-                if (automatic && code == 401)
+            setLoginPending(false);
+            if (code == 401) {
+                password->clear();
+                if (automatic)
                     settings.remove(profile + "/refresh");
-                message(code, data);
+                loginNotice(automatic ? "登录已过期，请重新输入密码。"
+                    : "账号或密码错误。请使用当前账号，数字账号无需加邮箱后缀。改名后旧邮箱已失效。");
+                password->setFocus();
                 return;
             }
+            if (code != 200) {
+                if (code == 429)
+                    loginNotice("登录过于频繁，请稍后再试。");
+                else if (!code)
+                    loginNotice("无法连接平台，请检查网络、平台地址和 HTTPS 证书后重试。");
+                else
+                    loginNotice(QString("登录失败（HTTP %1），请检查平台地址或稍后重试。").arg(code));
+                return;
+            }
+            if (data.object()["access_token"].toString().isEmpty() ||
+                data.object()["refresh_token"].toString().isEmpty()) {
+                loginNotice("平台未返回有效登录凭证，请核对平台地址。");
+                return;
+            }
+            password->clear();
+            loginFeedback.clear();
+            loginFeedback.setStyleSheet({});
             applyTokens(data.object());
             settings.setValue("server", origin.toString());
             settings.setValue("remember", remember->isChecked());
@@ -402,7 +470,7 @@ private:
         }
         if (deviceKey.isEmpty()) {
             request("POST","/devices",access,{{"name",QSysInfo::machineHostName()},
-                    {"os",QSysInfo::prettyProductName()},{"version","0.3.0"}},
+                    {"os",QSysInfo::prettyProductName()},{"version","0.3.1"}},
                     [this](int code,const QJsonDocument &data) {
                 working = false;
                 if (code != 201) {
@@ -696,8 +764,8 @@ private:
 
 int main(int argc, char **argv)
 {
-    QSslSocket::setActiveBackend("openssl");
     QApplication application(argc, argv);
+    QSslSocket::setActiveBackend("openssl");
     application.setOrganizationName("RemoteX");
     application.setApplicationName("RemoteX");
     if (application.arguments().contains("--self-test")) {

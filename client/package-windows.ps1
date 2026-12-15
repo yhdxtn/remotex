@@ -152,7 +152,7 @@ try {
     $xml.WriteStartElement('Package')
     $xml.WriteAttributeString('Name', 'RemoteX')
     $xml.WriteAttributeString('Manufacturer', 'RemoteX')
-    $xml.WriteAttributeString('Version', '0.3.0')
+    $xml.WriteAttributeString('Version', '0.3.1')
     $xml.WriteAttributeString('UpgradeCode', 'f4a1d046-562b-4f29-87b2-48144c503c35')
     $xml.WriteAttributeString('Scope', 'perUser')
     $xml.WriteStartElement('MajorUpgrade')
