@@ -1168,7 +1168,7 @@ private:
         }
         if(!QRegularExpression("^[a-f0-9-]{36}$").match(peer).hasMatch()||peer==deviceId){status.setText("请选择其他设备");return;}
         if(QMessageBox::question(this,"信任此控制端",
-            "允许设备 "+peer+" 在本机开启接收时直接查看桌面、收听声音、操作键鼠并交换文件？退出账号后仍可接收。可随时暂停或撤销。",
+            "允许设备 "+peer+" 在本机开启接收时直接查看桌面、收听声音、操作键鼠、同步文本剪贴板及使用共享目录？退出账号后仍可接收。可随时暂停或撤销。",
             QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         rememberTrust(peer);
     }
@@ -1230,7 +1230,7 @@ private:
             }
             if (sender.isEmpty()) {status.setText("请选择收到的待审批请求");return;}
             if (QMessageBox::question(this,"共享本机桌面",
-                    "允许设备 "+sender+" 查看屏幕、收听声音、控制键鼠并交换文件？授权最长 15 分钟。",
+                    "允许设备 "+sender+" 查看屏幕、收听声音、控制键鼠、同步文本剪贴板及使用共享目录？授权最长 15 分钟。",
                     QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
         }
         if(state=="ended"){waiting.clear();desktop.stop();endProgress();}
