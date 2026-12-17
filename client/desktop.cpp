@@ -5,7 +5,10 @@
 #include <QJsonObject>
 #include <QTimer>
 
-Desktop::Desktop(QWidget *parent):QObject(parent),owner(parent) {
+Desktop::Desktop(QWidget *parent):QObject(parent),owner(parent),tools(parent) {
+    tools.send=[this](QJsonObject message){
+        if(!id.isEmpty()) link.write(QJsonDocument(message).toJson(QJsonDocument::Compact)+'\n');
+    };
     connect(&link,&QProcess::readyReadStandardOutput,this,[this]{ready();});
     connect(&link,&QProcess::finished,this,[this]{
         auto detail=QString::fromUtf8(link.readAllStandardError()).trimmed().right(380);
@@ -22,13 +25,14 @@ void Desktop::start(QString origin,QString session,QByteArray credential,bool vi
     if (!id.isEmpty() || session.isEmpty()) return;
     id=session;
     viewing=viewer;
+    tools.start(viewing);
     quality=streamQuality;
     if (sharing) sharing(!viewer);
     output.clear();
     if (viewing && progress) progress("正在协商安全连接…");
     link.start(QCoreApplication::applicationDirPath()+"/rxlink.exe",QStringList{});
     link.write(QJsonDocument(QJsonObject{{"origin",origin},{"session",id},
-        {"credential",QString::fromLatin1(credential)},{"viewer",viewer},{"progress",viewer}}).toJson(QJsonDocument::Compact)+"\n");
+        {"credential",QString::fromLatin1(credential)},{"viewer",viewer},{"progress",viewer},{"aux",true}}).toJson(QJsonDocument::Compact)+"\n");
 }
 void Desktop::ready() {
     output+=link.readAllStandardOutput();
@@ -44,20 +48,30 @@ void Desktop::handleLine(const QByteArray &line) {
     const auto message=QJsonDocument::fromJson(line).object();
     const auto error=message.value("error").toString();
     if (!error.isEmpty()) {finish(QString("安全桌面连接失败 · %1").arg(error));return;}
+    if (message.contains("tools")) {
+        tools.setChannel(message.value("tools").toBool());
+        if (window) window->showTools(tools.available());
+        return;
+    }
+    if (message.contains("aux")) {tools.receive(message.value("aux").toObject());return;}
     const auto stage=message.value("stage").toString();
-    if (viewing && !stage.isEmpty()) {
+    if (!stage.isEmpty()) {
         static const QHash<QString,QString> phases{
             {"gather","正在准备网络地址…"},{"peer","正在交换连接信息…"},
             {"route","正在尝试直连，必要时使用中继…"},{"secure","正在建立加密通道…"},
             {"host","正在等待对方准备桌面…"}
         };
+        if (stage=="locked" || stage=="secure_desktop" || stage=="unlocked") {
+            tools.setUnlocked(stage=="unlocked");
+            if (window) window->showTools(tools.available());
+        }
         if (window && stage=="locked") window->setRemoteLocked(true);
         if (window && stage=="secure_desktop") window->setSecureDesktop(true);
         if (window && stage=="unlocked") {
             window->setSecureDesktop(false);
             window->setRemoteLocked(false);
         }
-        if (progress && phases.contains(stage)) progress(phases.value(stage));
+        if (viewing && progress && phases.contains(stage)) progress(phases.value(stage));
         return;
     }
     const auto pin=message.value("pin").toString().toLatin1();
@@ -68,6 +82,8 @@ void Desktop::handleLine(const QByteArray &line) {
         if (window) return;
         if (progress) progress(QString("%1 · 正在安全配对…").arg(mode));
         window=new Viewer(owner);
+        window->openFiles=[this]{showFiles(window);};
+        window->showTools(tools.available());
         window->progress=[this](QString phase){if(progress)progress(phase);};
         window->firstFrame=[this,mode](QSize size){if(connected)connected(mode,size);};
         window->finished=[this,session=id](QString reason){
@@ -75,6 +91,9 @@ void Desktop::handleLine(const QByteArray &line) {
         };
         window->begin(pin,quality);
     } else report(QString("%1 · 已授权共享本机桌面及键鼠，点击结束可断开").arg(mode));
+}
+void Desktop::showFiles(QWidget *parent) {
+    if (!id.isEmpty()) tools.show(parent);
 }
 void Desktop::finish(QString reason) {
     if (id.isEmpty()) return;
@@ -84,6 +103,7 @@ void Desktop::finish(QString reason) {
 }
 void Desktop::stop() {
     id.clear();
+    tools.stop();
     if (sharing) sharing(false);
     if (link.state()!=QProcess::NotRunning) {
         link.closeWriteChannel();

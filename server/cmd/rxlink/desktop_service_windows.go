@@ -130,7 +130,7 @@ func checkServicePipe(conn net.Conn) error {
 	return nil
 }
 
-func relaySecureHost(ctx context.Context, c config, sink io.Writer) (bool, error) {
+func relaySecureHost(ctx context.Context, c config, input io.Reader, sink io.Writer) (bool, error) {
 	dial, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	pipe, err := winio.DialPipeAccess(dial, controlPipe, clientPipeAccess)
@@ -150,6 +150,8 @@ func relaySecureHost(ctx context.Context, c config, sink io.Writer) (bool, error
 	if err = json.NewEncoder(pipe).Encode(c); err != nil {
 		return true, err
 	}
+	_ = pipe.SetWriteDeadline(time.Time{})
+	go func() { _, _ = io.Copy(pipe, input); _ = pipe.Close() }()
 	_, err = io.Copy(sink, pipe)
 	return true, err
 }
@@ -188,9 +190,6 @@ func (h desktopServiceHandler) runClient(ctx context.Context, client net.Conn) e
 		return errors.New("invalid secure desktop request")
 	}
 	_ = client.SetReadDeadline(time.Time{})
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() { _, _ = input.ReadByte(); cancel() }()
 	name := rand.Text()
 	listener, err := winio.ListenPipe(workerPrefix+name, &winio.PipeConfig{SecurityDescriptor: "D:P(A;;GA;;;SY)"})
 	if err != nil {
@@ -221,6 +220,8 @@ func (h desktopServiceHandler) runClient(ctx context.Context, client net.Conn) e
 	if err = json.NewEncoder(worker).Encode(c); err != nil {
 		return err
 	}
+	_ = worker.SetWriteDeadline(time.Time{})
+	go func() { _, _ = io.Copy(worker, input); _ = worker.Close() }()
 	_, err = io.Copy(client, worker)
 	return err
 }
@@ -300,8 +301,7 @@ func serveDesktopWorker(path string) error {
 	_ = pipe.SetReadDeadline(time.Time{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _, _ = input.ReadByte(); cancel() }()
-	if err = run(ctx, c, pipe, true); err != nil && ctx.Err() == nil {
+	if err = run(ctx, c, input, pipe, true); err != nil && ctx.Err() == nil {
 		_ = pipe.SetWriteDeadline(time.Now().Add(time.Second))
 		_ = json.NewEncoder(pipe).Encode(map[string]string{"error": err.Error()})
 	}

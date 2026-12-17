@@ -16,6 +16,8 @@
 #include <QTableWidget>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QMimeData>
 #include <QNetworkAccessManager>
 #include <QRegularExpression>
 #include <QPointer>
@@ -33,6 +35,8 @@
 #include <QInputDialog>
 #include <QCryptographicHash>
 #include <QKeyEvent>
+#include <QTemporaryDir>
+#include <QTreeWidget>
 #include "desktop.h"
 #include <cmath>
 #define SDL_MAIN_HANDLED
@@ -48,6 +52,105 @@ void record(QString text) {
     file.open(QIODevice::Append);
     file.write(QTime::currentTime().toString("HH:mm:ss.zzz ").toUtf8()+text.toUtf8()+"\n");
 }
+
+class ToolsProbe {
+public:
+    ToolsProbe(Desktop &desktop,bool host,QString nonce):tools(desktop.tools),host(host),nonce(std::move(nonce)) {}
+    ~ToolsProbe() {
+        if (window) delete window;
+        if (original && QApplication::clipboard()->text().contains(nonce)) {
+            tools.stop();
+            QApplication::clipboard()->setMimeData(original.release());
+        }
+    }
+    bool prepare() {
+        if (!folder.isValid() || !QDir(folder.path()).mkdir("Upload")) return false;
+        original=std::make_unique<QMimeData>();
+        const auto *clipboard=QApplication::clipboard()->mimeData();
+        if (clipboard) for (const auto &type:clipboard->formats()) original->setData(type,clipboard->data(type));
+        if (host) {
+            if (!tools.shared.setRoot(folder.path())) return false;
+            return write("return.bin",data('R'));
+        }
+        return write("return.bin","original") && write("Upload/payload.bin",data('S')) && write("Upload/empty.txt",{});
+    }
+    void tick(QWidget *owner) {
+        if (!tools.available()) return;
+        const auto outbound=QString("RemoteX 剪贴板验证 📋\n%1 controller").arg(nonce);
+        const auto inbound=QString("RemoteX 剪贴板验证 📋\n%1 receiver").arg(nonce);
+        if (host) {
+            if (!clipboardOk && QApplication::clipboard()->text()==outbound) {
+                clipboardOk=true;
+                QApplication::clipboard()->setText(inbound);
+                record("Unicode clipboard received and sent back");
+            }
+            if (!filesOk && read("Upload (1)/payload.bin")==data('S') && QFileInfo::exists(folder.filePath("Upload (1)/empty.txt"))) {
+                filesOk=true;
+                record("Uploaded folder verified including empty file and conflict suffix");
+            }
+            return;
+        }
+        if (!window) {
+            window=makeFileBrowser(owner,&tools,folder.path());
+            window->show();
+        }
+        if (!clipboardOk && QApplication::clipboard()->text()==inbound) {
+            clipboardOk=true;
+            record("Unicode clipboard round trip verified");
+        }
+        if (!clipboardOk && (!copy.isValid() || copy.elapsed()>1500)) {
+            QApplication::clipboard()->setText(outbound);
+            copy.restart();
+        }
+        const auto trees=window->findChildren<QTreeWidget*>();
+        if (trees.size()!=2) return;
+        if (phase==0 && choose(trees[0],"Upload") && click("发送到远端 →")) phase=1;
+        if (phase==1 && window->findChild<QListWidget*>()->count()>=2 &&
+            choose(trees[1],"return.bin") && click("← 保存到本地")) phase=2;
+        if (phase==2 && !filesOk && read("return (1).bin")==data('R') && read("return.bin")=="original") {
+            filesOk=true;
+            record("Downloaded file checksum verified; original preserved");
+        }
+    }
+    bool passed() const {return clipboardOk && filesOk;}
+private:
+    static QByteArray data(char seed) {
+        QByteArray result(FileShare::blockSize*2+37,Qt::Uninitialized);
+        for(qsizetype i=0;i<result.size();++i) result[i]=char((i*13+seed)%251);
+        return result;
+    }
+    bool write(const QString &name,const QByteArray &bytes) {
+        QFile file(folder.filePath(name));
+        return file.open(QIODevice::WriteOnly) && file.write(bytes)==bytes.size() && file.flush();
+    }
+    QByteArray read(const QString &name) const {
+        QFile file(folder.filePath(name));
+        return file.open(QIODevice::ReadOnly)?file.readAll():QByteArray();
+    }
+    static bool choose(QTreeWidget *tree,const QString &name) {
+        for(int i=0;i<tree->topLevelItemCount();++i) if(auto *item=tree->topLevelItem(i);item->text(0)==name) {
+            tree->setCurrentItem(item);
+            return true;
+        }
+        return false;
+    }
+    bool click(const QString &text) {
+        for(auto *button:window->findChildren<QPushButton*>()) if(button->isEnabled() && button->text()==text) {
+            button->click();
+            return true;
+        }
+        return false;
+    }
+    SessionTools &tools;
+    bool host,clipboardOk=false,filesOk=false;
+    QString nonce;
+    QTemporaryDir folder;
+    QPointer<QDialog> window;
+    std::unique_ptr<QMimeData> original;
+    QElapsedTimer copy;
+    int phase=0;
+};
+
 class Pattern : public QWidget {
 public:
     int mouse=0,keys=0;
@@ -96,6 +199,12 @@ int main(int argc,char**argv){
     if(!guest)settings.setValue(profile+"/device",protectSecret(data["credential"].toString().toLatin1()));
     settings.setValue("remember",false);
     Window w;
+    const auto nonce=data["tools_probe"].toString();
+    std::unique_ptr<ToolsProbe> tools;
+    if (!nonce.isEmpty()) {
+        tools=std::make_unique<ToolsProbe>(w.desktop,host,nonce);
+        if (!tools->prepare()) return 9;
+    }
     w.show();
     w.server->setText(origin);
     if(!guest){
@@ -116,7 +225,12 @@ int main(int argc,char**argv){
         if(previous!=w.status.text()){previous=w.status.text();record(previous);}
         if(clock.elapsed()>85000){record("timeout");app.exit(5);return;}
         if (!w.desktop.session().isEmpty()) started=true;
-        if (started && w.desktop.session().isEmpty()){record("closed");app.exit((host?(pattern.mouse && pattern.keys && tone):passed)?0:4);return;}
+        if (started && w.desktop.session().isEmpty()){
+            record("closed");
+            app.exit((host?(pattern.mouse && pattern.keys && tone):passed) && (!tools || tools->passed())?0:4);
+            return;
+        }
+        if (tools && started) tools->tick(&w);
         if(host && (started || (guest && announced))){
             if(!pattern.isVisible()){
                 pattern.setWindowFlag(Qt::WindowStaysOnTopHint);
@@ -141,7 +255,7 @@ int main(int argc,char**argv){
         }
         if(auto *screen=w.desktop.screen()){
             if(!live.isValid()) live.start();
-            if(live.elapsed()>12000){record("ending");w.decide("ended");return;}
+            if(live.elapsed()>12000 && (!tools || tools->passed())){record("ending");w.decide("ended");return;}
             auto image=screen->currentFrame();
             if(!image.isNull()){
                 if(!firstFrame){

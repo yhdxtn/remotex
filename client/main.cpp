@@ -1,7 +1,7 @@
 #include "credentials.h"
+#include "transfers.h"
 #include "desktop.h"
 #include <QRegularExpression>
-#include "transfers.h"
 #include "workspace.h"
 #include <QButtonGroup>
 #include <QDateTime>
@@ -408,7 +408,8 @@ private:
         status.setObjectName("status");
         bottom->addWidget(&status,1);
         fileButton=button(bottom,"文件传输",[this]{
-            if(!desktop.session().isEmpty())showTransfers(this,origin,desktop.session(),deviceId,deviceKey);
+            if (desktop.hasFileChannel()) desktop.showFiles(this);
+            else if (!desktop.session().isEmpty()) showTransfers(this,origin,desktop.session(),deviceId,deviceKey);
         },"",0xE8B7);
         endButton=button(bottom,"结束连接",[this]{decide("ended");},"danger");
         layout->addLayout(bottom);
@@ -945,7 +946,7 @@ private:
                             if(incomingId!=id){
                                 incomingId=id;
                                 incomingPeer=source;
-                                incomingText->setText(QString("%1 · %2（%3）请求查看屏幕、听取声音、操作键鼠和交换文件。\n信任后，这台设备再次连接将自动获准。")
+                                incomingText->setText(QString("%1 · %2（%3）请求查看屏幕、听取声音、操作键鼠、同步文本剪贴板及使用共享目录。\n信任后，这台设备再次连接将自动获准。")
                                     .arg(record["source_account"].toString(),record["source_name"].toString(),ui::formatted(record["source_code"].toString())));
                                 incoming->show();
                                 QApplication::alert(this);

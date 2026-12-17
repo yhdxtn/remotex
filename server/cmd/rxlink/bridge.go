@@ -42,7 +42,8 @@ func forward(ctx context.Context, c net.Conn, s *quic.Stream) {
 	<-done
 }
 
-func receiveTCP(ctx context.Context, q *quic.Conn) error {
+func receiveTCP(ctx context.Context, q *quic.Conn, tools *auxiliary) error {
+	var toolStream atomic.Bool
 	for {
 		stream, err := q.AcceptStream(ctx)
 		if err != nil {
@@ -51,12 +52,21 @@ func receiveTCP(ctx context.Context, q *quic.Conn) error {
 		go func() {
 			var selector [1]byte
 			_ = stream.SetReadDeadline(time.Now().Add(4 * time.Second))
-			if _, err := io.ReadFull(stream, selector[:]); err != nil || int(selector[0]) >= len(tcpPorts) {
+			if _, err := io.ReadFull(stream, selector[:]); err != nil {
 				stream.CancelRead(1)
 				stream.CancelWrite(1)
 				return
 			}
 			_ = stream.SetReadDeadline(time.Time{})
+			if tools != nil && selector[0] == auxSelector && toolStream.CompareAndSwap(false, true) {
+				tools.exchange(ctx, stream)
+				return
+			}
+			if int(selector[0]) >= len(tcpPorts) {
+				stream.CancelRead(1)
+				stream.CancelWrite(1)
+				return
+			}
 			dial := net.Dialer{Timeout: 3 * time.Second}
 			c, err := dial.DialContext(ctx, "tcp4", addr(false, tcpPorts[selector[0]]))
 			if err != nil {
@@ -193,7 +203,19 @@ const (
 
 // The readiness byte is unchanged for older peers. Following bytes carry
 // state changes over the same authenticated stream, independently of video.
-func sendDesktopState(ctx context.Context, stream *quic.SendStream, secureHost bool) {
+func desktopStage(state byte) string {
+	switch state {
+	case desktopLocked:
+		return "locked"
+	case desktopUnlocked:
+		return "unlocked"
+	case desktopSecure:
+		return "secure_desktop"
+	}
+	return ""
+}
+
+func sendDesktopState(ctx context.Context, stream *quic.SendStream, secureHost bool, tools *auxiliary) {
 	defer stream.Close()
 	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
@@ -204,6 +226,9 @@ func sendDesktopState(ctx context.Context, stream *quic.SendStream, secureHost b
 			state = desktopSecure
 		}
 		if state != 0 && state != previous {
+			if tools != nil {
+				_ = tools.output.Encode(map[string]string{"stage": desktopStage(state)})
+			}
 			_ = stream.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if _, err := stream.Write([]byte{state}); err != nil {
 				return
@@ -226,18 +251,13 @@ func receiveDesktopState(ctx context.Context, stream *quic.ReceiveStream, progre
 		if _, err := io.ReadFull(stream, state[:]); err != nil {
 			return
 		}
-		switch state[0] {
-		case desktopLocked:
-			progress("locked")
-		case desktopUnlocked:
-			progress("unlocked")
-		case desktopSecure:
-			progress("secure_desktop")
+		if stage := desktopStage(state[0]); stage != "" {
+			progress(stage)
 		}
 	}
 }
 
-func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, progress func(string), secureHost bool) error {
+func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, progress func(string), secureHost bool, tools *auxiliary) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var group sync.WaitGroup
@@ -292,7 +312,7 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, 
 		}
 		stateStream = func() { receiveDesktopState(ctx, stream, progress) }
 	} else {
-		run(func() error { return receiveTCP(ctx, q) })
+		run(func() error { return receiveTCP(ctx, q, tools) })
 		stream, err := q.OpenUniStreamSync(ctx)
 		if err != nil {
 			return err
@@ -300,12 +320,15 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, 
 		if _, err = stream.Write([]byte{hostReadyAck}); err != nil {
 			return err
 		}
-		stateStream = func() { sendDesktopState(ctx, stream, secureHost) }
+		stateStream = func() { sendDesktopState(ctx, stream, secureHost, tools) }
 	}
 	if err := ready(); err != nil {
 		return err
 	}
 	group.Go(stateStream)
+	if viewer && tools != nil {
+		group.Go(func() { tools.open(ctx, q) })
+	}
 	select {
 	case err := <-failures:
 		return err

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <functional>
 #include <thread>
+class QToolButton;
 
 class Viewer final : public QWidget {
 public:
@@ -18,6 +19,8 @@ public:
     void present(QImage frame);
     void setRemoteLocked(bool locked);
     void setSecureDesktop(bool enabled);
+    void showTools(bool enabled);
+    std::function<void()> openFiles;
     std::function<void(QString)> finished;
     std::function<void(QString)> progress;
     std::function<void(QSize)> firstFrame;
@@ -47,6 +50,7 @@ private:
     QImage pending,shown;
     QMutex mutex;
     QTimer refresh;
+    QToolButton *files=nullptr;
     QElapsedTimer lastFrame,lastRecovery;
     bool remoteLocked=false, recovering=false, stalled=false, audioAvailable=true;
     bool secureDesktop=false, seenFrame=false;

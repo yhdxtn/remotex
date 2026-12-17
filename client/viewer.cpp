@@ -1,4 +1,6 @@
 #include "viewer.h"
+#include <QHBoxLayout>
+#include <QToolButton>
 #include "gamestream.h"
 #include <QCloseEvent>
 #include <QPainter>
@@ -121,9 +123,21 @@ Viewer::Viewer(QWidget *owner):QWidget(owner,Qt::Window) {
     setWindowTitle("RemoteX · 正在配对");
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
+    auto *toolbar=new QHBoxLayout(this);
+    toolbar->setContentsMargins(12,10,12,10);
+    toolbar->addStretch();
+    files=new QToolButton;
+    files->setText("文件传输");
+    files->setToolTip("打开文件传输窗口");
+    files->setFocusPolicy(Qt::NoFocus);
+    files->setStyleSheet("QToolButton {background:#16263d;color:white;border:1px solid #587099;border-radius:5px;padding:5px 10px;} QToolButton:hover {background:#1763e4;}");
+    toolbar->addWidget(files,0,Qt::AlignTop);
+    connect(files,&QToolButton::clicked,this,[this]{if (openFiles) openFiles();});
+    files->hide();
     connect(&refresh,&QTimer::timeout,this,&Viewer::refreshFrame);
     refresh.start(16);
 }
+void Viewer::showTools(bool enabled) {files->setVisible(enabled);}
 Viewer::~Viewer(){stop();}
 void Viewer::begin(QByteArray pin,StreamQuality quality) {
     if (active) return;

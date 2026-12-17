@@ -24,7 +24,7 @@ import (
 
 type config struct {
 	Origin, Session, Credential string
-	Viewer, Progress            bool
+	Viewer, Progress, Aux       bool
 }
 type linkInfo struct {
 	Viewer                         bool
@@ -35,6 +35,7 @@ type linkInfo struct {
 type offer struct {
 	Description transport.Description
 	Pin         [32]byte
+	Aux         bool `json:"aux,omitempty"`
 }
 type api struct {
 	client          *http.Client
@@ -108,8 +109,8 @@ var extraOptions []ice.AgentOption
 var onNominated func(string, string)
 var sessionID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
-func run(ctx context.Context, c config, sink io.Writer, secureHost bool) error {
-	output := json.NewEncoder(sink)
+func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureHost bool) error {
+	output := &sessionOutput{encoder: json.NewEncoder(sink)}
 	started := time.Now()
 	progress := func(stage string) {
 		if c.Viewer && c.Progress {
@@ -132,10 +133,11 @@ func run(ctx context.Context, c config, sink io.Writer, secureHost bool) error {
 	ctx, cancel := context.WithDeadline(ctx, info.Expires)
 	defer cancel()
 	if info.TrustedHost && !secureHost {
-		if handled, err := relaySecureHost(ctx, c, sink); handled || err != nil {
+		if handled, err := relaySecureHost(ctx, c, input, sink); handled || err != nil {
 			return err
 		}
 	}
+	messages := localMessages(ctx, input, cancel)
 	go func() {
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()
@@ -189,7 +191,7 @@ func run(ctx context.Context, c config, sink io.Writer, secureHost bool) error {
 		return err
 	}
 	progress("peer")
-	peer, err := a.exchange(handshake, offer{desc, id.Fingerprint()}, c.Viewer)
+	peer, err := a.exchange(handshake, offer{Description: desc, Pin: id.Fingerprint(), Aux: c.Aux}, c.Viewer)
 	if err != nil {
 		return err
 	}
@@ -226,12 +228,16 @@ func run(ctx context.Context, c config, sink io.Writer, secureHost bool) error {
 		}
 	}
 	progress("host")
+	var tools *auxiliary
+	if c.Aux && peer.Aux {
+		tools = &auxiliary{input: messages, output: output}
+	}
 	return bridge(ctx, channel.Conn, c.Viewer, func() error {
 		if !c.Viewer {
 			go a.report(ctx, channel.Conn, ep)
 		}
 		return output.Encode(map[string]any{"pin": pin, "path": path, "viewer": c.Viewer})
-	}, progress, secureHost)
+	}, progress, secureHost, tools)
 }
 
 func main() {
@@ -253,8 +259,7 @@ func runMain() error {
 	if err != nil || json.Unmarshal(line, &c) != nil {
 		return errors.New("invalid startup data")
 	}
-	go func() { _, _ = input.ReadByte(); cancel() }()
-	if err = run(ctx, c, os.Stdout, false); ctx.Err() == nil {
+	if err = run(ctx, c, input, os.Stdout, false); ctx.Err() == nil {
 		return err
 	}
 	return nil
