@@ -24,7 +24,7 @@ import (
 
 type config struct {
 	Origin, Session, Credential string
-	Viewer                      bool
+	Viewer, Progress            bool
 }
 type linkInfo struct {
 	Viewer                         bool
@@ -107,6 +107,13 @@ var extraOptions []ice.AgentOption
 var onNominated func(string, string)
 
 func run(ctx context.Context, c config) error {
+	output := json.NewEncoder(os.Stdout)
+	started := time.Now()
+	progress := func(stage string) {
+		if c.Viewer && c.Progress {
+			_ = output.Encode(map[string]any{"stage": stage, "elapsed_ms": time.Since(started).Milliseconds()})
+		}
+	}
 	origin, err := url.Parse(c.Origin)
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.RawQuery != "" || origin.Path != "" || origin.Fragment != "" || !regexp.MustCompile("^[0-9a-f-]{36}$").MatchString(c.Session) {
 		return errors.New("invalid platform or session")
@@ -139,6 +146,15 @@ func run(ctx context.Context, c config) error {
 	}()
 	handshake, stop := context.WithTimeout(ctx, 50*time.Second)
 	defer stop()
+	var hostReady func(context.Context, string) error
+	if !c.Viewer {
+		var cleanup func()
+		hostReady, cleanup, err = prepareHost(ctx)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+	}
 	var servers []*stun.URI
 	for _, raw := range []string{info.Stun, info.Turn} {
 		if raw == "" {
@@ -153,6 +169,7 @@ func run(ctx context.Context, c config) error {
 		}
 		servers = append(servers, uri)
 	}
+	progress("gather")
 	options := []ice.AgentOption{ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4}), ice.WithSTUNGatherTimeout(3 * time.Second)}
 	ep, desc, err := transport.Gather(handshake, servers, append(options, extraOptions...)...)
 	if err != nil {
@@ -163,14 +180,17 @@ func run(ctx context.Context, c config) error {
 	if err != nil {
 		return err
 	}
+	progress("peer")
 	peer, err := a.exchange(handshake, offer{desc, id.Fingerprint()}, c.Viewer)
 	if err != nil {
 		return err
 	}
+	progress("route")
 	socket, err := ep.Connect(handshake, peer.Description, c.Viewer)
 	if err != nil {
 		return err
 	}
+	progress("secure")
 	channel, err := transport.OpenSecure(handshake, socket, id, peer.Pin, c.Viewer)
 	if err != nil {
 		return err
@@ -192,19 +212,18 @@ func run(ctx context.Context, c config) error {
 	ctx, closeLink := context.WithCancel(ctx)
 	defer closeLink()
 	context.AfterFunc(channel.Conn.Context(), closeLink)
-	if !c.Viewer {
-		engine, err := startHost(ctx, pin)
-		if err != nil {
+	if hostReady != nil {
+		if err := hostReady(ctx, pin); err != nil {
 			return err
 		}
-		defer engine()
 	}
+	progress("host")
 	return bridge(ctx, channel.Conn, c.Viewer, func() error {
 		if !c.Viewer {
 			go a.report(ctx, channel.Conn, ep)
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"pin": pin, "path": path, "viewer": c.Viewer})
-	})
+		return output.Encode(map[string]any{"pin": pin, "path": path, "viewer": c.Viewer})
+	}, progress)
 }
 
 func main() {

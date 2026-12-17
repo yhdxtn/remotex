@@ -15,6 +15,7 @@ inline QString style() {
     QWidget#list {border-right:1px solid #e4eaf5;}
     QWidget#summary {background:#f0f6ff;border:1px solid #e0ebfc;border-radius:14px;}
     QWidget#incoming {background:#fff7e9;border-bottom:1px solid #f0dfbf;}
+    QWidget#connectionPanel {background:#edf4ff;border-bottom:1px solid #cddffb;}
     QLabel {background:transparent;border:none;}
     QLabel#brand {font-family:'Segoe UI';font-size:23px;font-weight:700;color:#1757c6;}
     QLabel#heading {font-size:21px;font-weight:700;}

@@ -7,6 +7,8 @@ import (
 	"errors"
 )
 
-func startHost(context.Context, string) (func(), error) {
-	return nil, errors.New("Sunshine management requires Windows")
+func prepareHost(context.Context) (func(context.Context, string) error, func(), error) {
+	return nil, nil, errors.New("Sunshine management requires Windows")
 }
+
+func desktopState() byte { return 0 }

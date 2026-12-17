@@ -46,7 +46,7 @@
 void record(QString text) {
     QFile file("probe.log");
     file.open(QIODevice::Append);
-    file.write(QTime::currentTime().toString("HH:mm:ss ").toUtf8()+text.toUtf8()+"\n");
+    file.write(QTime::currentTime().toString("HH:mm:ss.zzz ").toUtf8()+text.toUtf8()+"\n");
 }
 class Pattern : public QWidget {
 public:
@@ -106,7 +106,7 @@ int main(int argc,char**argv){
     auto peer=data["peer"].toString();
     QString previous;
     bool passed=false;
-    bool clicked=false,started=false,pressed=false,announced=false;
+    bool clicked=false,started=false,pressed=false,announced=false,firstFrame=false;
     QTimer tick;
     QElapsedTimer clock,live;
     clock.start();
@@ -144,9 +144,14 @@ int main(int argc,char**argv){
             if(live.elapsed()>12000){record("ending");w.decide("ended");return;}
             auto image=screen->currentFrame();
             if(!image.isNull()){
+                if(!firstFrame){
+                    firstFrame=true;
+                    if(!w.connectionPanel->isHidden()){record("connection progress remained visible after first frame");app.exit(8);return;}
+                    record("first frame displayed; connection progress cleared");
+                }
                 auto c=image.pixelColor(image.width()/4,image.height()/4);
                 auto d=image.pixelColor(image.width()*3/4,image.height()*3/4);
-                if(!pressed&&c.red()>170&&c.green()<95&&d.green()>130&&d.red()<90){
+                if(!pressed&&screen->connected&&c.red()>170&&c.green()<95&&d.green()>130&&d.red()<90){
                     pressed=true;
                     record("test pattern matched");
                     QPointF pt(screen->width()/2,screen->height()/2);
@@ -162,7 +167,7 @@ int main(int argc,char**argv){
                 if(live.elapsed()%1000<200){
                     const QString summary=QString("%1x%2 frames=%3 audio=%4 peak=%5 SDL_consumed=%6").arg(image.width()).arg(image.height()).arg(screen->frames.load()).arg(screen->samples.load()).arg(screen->peak.load()).arg(screen->played.load());
                     record(summary);
-                    if(pressed && image.size()==QSize(1280,720) && screen->frames>30 && screen->peak>200 && screen->played>48000)passed=true;
+                    if(pressed && image.size()==QSize(1920,1080) && screen->frames>30 && screen->peak>200 && screen->played>48000)passed=true;
                 }
             }
         }
@@ -189,6 +194,8 @@ int main(int argc,char**argv){
                 record("connect by receiver code from signed-in client");
                 w.destination->setText(data["code"].toString());
                 w.codeButton->click();
+                if(w.connectionPanel->isHidden()){record("connection progress missing");app.exit(8);return;}
+                record("connection progress visible on click");
                 clicked=true;
                 return;
             }
@@ -204,6 +211,8 @@ int main(int argc,char**argv){
                 }
                 record("click viewer");
                 for(auto *b:w.findChildren<QPushButton*>())if(b->text()=="连接桌面")b->click();
+                if(w.connectionPanel->isHidden()){record("connection progress missing");app.exit(8);return;}
+                record("connection progress visible on click");
                 break;
             }
         }else{

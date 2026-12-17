@@ -1,5 +1,6 @@
 #include "desktop.h"
 #include <QCoreApplication>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTimer>
@@ -17,34 +18,56 @@ Desktop::Desktop(QWidget *parent):QObject(parent),owner(parent) {
     });
 }
 Desktop::~Desktop(){stop();}
-void Desktop::start(QString origin,QString session,QByteArray credential,bool viewer) {
+void Desktop::start(QString origin,QString session,QByteArray credential,bool viewer,StreamQuality streamQuality) {
     if (!id.isEmpty() || session.isEmpty()) return;
     id=session;
     viewing=viewer;
+    quality=streamQuality;
     if (sharing) sharing(!viewer);
     output.clear();
-    report("正在协商安全连接…");
+    if (viewing && progress) progress("正在协商安全连接…");
     link.start(QCoreApplication::applicationDirPath()+"/rxlink.exe",QStringList{});
     link.write(QJsonDocument(QJsonObject{{"origin",origin},{"session",id},
-        {"credential",QString::fromLatin1(credential)},{"viewer",viewer}}).toJson(QJsonDocument::Compact)+"\n");
+        {"credential",QString::fromLatin1(credential)},{"viewer",viewer},{"progress",viewer}}).toJson(QJsonDocument::Compact)+"\n");
 }
 void Desktop::ready() {
     output+=link.readAllStandardOutput();
-    if (id.isEmpty() || !output.contains('\n')) return;
-    auto message=QJsonDocument::fromJson(output).object();
-    output.clear();
+    while (!id.isEmpty()) {
+        const auto end=output.indexOf('\n');
+        if (end<0) return;
+        const auto line=output.left(end);
+        output.remove(0,end+1);
+        handleLine(line);
+    }
+}
+void Desktop::handleLine(const QByteArray &line) {
+    const auto message=QJsonDocument::fromJson(line).object();
+    const auto stage=message.value("stage").toString();
+    if (viewing && !stage.isEmpty()) {
+        static const QHash<QString,QString> phases{
+            {"gather","正在准备网络地址…"},{"peer","正在交换连接信息…"},
+            {"route","正在尝试直连，必要时使用中继…"},{"secure","正在建立加密通道…"},
+            {"host","正在等待对方准备桌面…"}
+        };
+        if (window && (stage=="locked" || stage=="unlocked")) window->setRemoteLocked(stage=="locked");
+        if (progress && phases.contains(stage)) progress(phases.value(stage));
+        return;
+    }
     const auto pin=message.value("pin").toString().toLatin1();
     if (pin.size()!=4 || message.value("viewer").toBool()!=viewing) {finish("会话协商失败");return;}
     const auto path=message.value("path").toObject();
     const auto mode=path.value("Relayed").toBool()?"TURN":"P2P";
-    report(QString(viewing?"%1 · 正在启动桌面串流":"%1 · 已授权共享本机桌面及键鼠，点击结束可断开").arg(mode));
     if (viewing) {
+        if (window) return;
+        if (progress) progress(QString("%1 · 正在安全配对…").arg(mode));
         window=new Viewer(owner);
+        window->progress=[this](QString phase){if(progress)progress(phase);};
+        window->firstFrame=[this,mode](QSize size){if(connected)connected(mode,size);};
         window->finished=[this,session=id](QString reason){
             QTimer::singleShot(0,this,[this,session,reason]{if(session==id)finish(reason);});
         };
-        window->begin(pin);
-    }
+        window->begin(pin,quality);
+    } else report(QString("%1 · 已授权共享本机桌面及键鼠，点击结束可断开").arg(mode));
 }
 void Desktop::finish(QString reason) {
     if (id.isEmpty()) return;

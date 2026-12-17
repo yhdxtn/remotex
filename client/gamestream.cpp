@@ -144,7 +144,7 @@ int desktopId(const QByteArray &body) {
     throw std::runtime_error("Desktop unavailable");
 }
 }
-Launch launchDesktop(const QByteArray &pin) {
+Launch launchDesktop(const QByteArray &pin, StreamQuality quality) {
     Client client;
     client.pair(pin);
     auto info=client.get("/serverinfo");
@@ -155,10 +155,11 @@ Launch launchDesktop(const QByteArray &pin) {
     launch.codecs=field(info,"ServerCodecModeSupport").toInt();
     auto &cfg=launch.stream;
     LiInitializeStreamConfiguration(&cfg);
-    cfg.width=1280;
-    cfg.height=720;
+    const bool clear=quality==StreamQuality::Clear;
+    cfg.width=clear?1920:1280;
+    cfg.height=clear?1080:720;
     cfg.fps=30;
-    cfg.bitrate=6500;
+    cfg.bitrate=clear?14000:6500;
     cfg.packetSize=960;
     cfg.audioConfiguration=AUDIO_CONFIGURATION_STEREO;
     cfg.supportedVideoFormats=VIDEO_FORMAT_H264;
@@ -167,8 +168,9 @@ Launch launchDesktop(const QByteArray &pin) {
     require(RAND_bytes(reinterpret_cast<unsigned char*>(cfg.remoteInputAesKey),16)==1
             && RAND_bytes(reinterpret_cast<unsigned char*>(cfg.remoteInputAesIv),4)==1,"key generation failed");
     auto keyId=qFromBigEndian<quint32>(cfg.remoteInputAesIv);
+    const auto mode=QByteArray::number(cfg.width)+"x"+QByteArray::number(cfg.height)+"x"+QByteArray::number(cfg.fps);
     auto result=client.get("/launch","&appid="+QByteArray::number(app)+
-        "&mode=1280x720x30&additionalStates=1&sops=0&rikey="+QByteArray(cfg.remoteInputAesKey,16).toHex()+
+        "&mode="+mode+"&additionalStates=1&sops=0&rikey="+QByteArray(cfg.remoteInputAesKey,16).toHex()+
         "&rikeyid="+QByteArray::number(keyId)+"&localAudioPlayMode=1&surroundAudioInfo="+
         QByteArray::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(cfg.audioConfiguration))+
         "&remoteControllersBitmap=0&gcmap=0&gcpersist=0"+LiGetLaunchUrlQueryParameters());

@@ -121,23 +121,21 @@ Viewer::Viewer(QWidget *owner):QWidget(owner,Qt::Window) {
     setWindowTitle("RemoteX · 正在配对");
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
-    connect(&refresh,&QTimer::timeout,this,[this]{
-        QMutexLocker lock(&mutex);
-        if (pending.isNull()) return;
-        shown=std::move(pending);
-        update();
-    });
+    connect(&refresh,&QTimer::timeout,this,&Viewer::refreshFrame);
     refresh.start(16);
 }
 Viewer::~Viewer(){stop();}
-void Viewer::begin(QByteArray pin) {
+void Viewer::begin(QByteArray pin,StreamQuality quality) {
     if (active) return;
     active=this;
     show();
-    worker=std::thread([this,pin] {
+    worker=std::thread([this,pin,quality] {
         try {
-            auto launch=launchDesktop(pin);
+            auto launch=launchDesktop(pin,quality);
             if (stopping) return;
+            QMetaObject::invokeMethod(this,[this]{
+                if (progress && !stopping) progress("正在启动串流，等待第一帧…");
+            });
             SERVER_INFORMATION server{};
             LiInitializeServerInformation(&server);
             server.address="127.0.0.2";
@@ -160,9 +158,7 @@ void Viewer::begin(QByteArray pin) {
             starting=false;
             if (result) throw std::runtime_error("GameStream "+std::to_string(result));
             connected=true;
-            QMetaObject::invokeMethod(this,[this,audible=output!=0]{
-                setWindowTitle(audible?"RemoteX · 远程桌面 · F11 全屏":"RemoteX · 远程桌面 · 音频输出不可用");
-            });
+            QMetaObject::invokeMethod(this,[this,audible=output!=0]{audioAvailable=audible;});
         } catch (const std::exception &e) {
             QMetaObject::invokeMethod(this,[this,message=QString::fromUtf8(e.what())]{
                 if (!stopping && finished) finished(message);
@@ -184,6 +180,60 @@ void Viewer::present(QImage image) {
     pending=std::move(image);
     ++frames;
 }
+void Viewer::setRemoteLocked(bool locked) {
+    if (remoteLocked==locked) return;
+    if (locked) releaseInput();
+    remoteLocked=locked;
+    recovering=!locked;
+    {
+        QMutexLocker lock(&mutex);
+        pending=QImage();
+    }
+    lastRecovery.invalidate();
+    update();
+}
+
+void Viewer::refreshFrame() {
+    QImage next;
+    {
+        QMutexLocker lock(&mutex);
+        next=std::move(pending);
+    }
+    if (!remoteLocked && !next.isNull()) {
+        const bool first=shown.isNull();
+        const bool changed=shown.size()!=next.size();
+        shown=std::move(next);
+        lastFrame.restart();
+        recovering=stalled=false;
+        if (changed)
+            setWindowTitle(QString("RemoteX · %1 × %2 · %3")
+                .arg(shown.width()).arg(shown.height()).arg(audioAvailable?"F11 全屏":"音频输出不可用"));
+        if (first && firstFrame) firstFrame(shown.size());
+        update();
+        return;
+    }
+    if (remoteLocked || !connected) return;
+    if (lastFrame.isValid() && lastFrame.elapsed()>=3000 && !stalled) {
+        releaseInput();
+        stalled=true;
+        update();
+    }
+    if ((recovering || stalled) && (!lastRecovery.isValid() || lastRecovery.elapsed()>=5000)) {
+        LiRequestIdrFrame();
+        lastRecovery.restart();
+    }
+}
+
+bool Viewer::inputReady() const {
+    return connected && !shown.isNull() && !remoteLocked && !stalled && !recovering;
+}
+
+QString Viewer::notice() const {
+    if (remoteLocked) return "对方电脑已锁屏\n在被控电脑上解锁 Windows 后，画面会自动恢复。";
+    if (recovering) return "对方电脑已解锁，正在恢复画面…";
+    if (stalled) return "画面暂时中断，正在尝试恢复…\n如果持续无法恢复，可关闭窗口后重新连接。";
+    return shown.isNull()?QString("正在建立加密桌面连接，等待画面…"):QString();
+}
 QRect Viewer::viewport() const {
     auto s=shown.size().scaled(size(),Qt::KeepAspectRatio);
     return QRect(QPoint((width()-s.width())/2,(height()-s.height())/2),s);
@@ -191,10 +241,18 @@ QRect Viewer::viewport() const {
 void Viewer::paintEvent(QPaintEvent*) {
     QPainter painter(this);
     painter.fillRect(rect(),Qt::black);
-    if (shown.isNull()) {
-        painter.setPen(Qt::white);
-        painter.drawText(rect(),Qt::AlignCenter,"正在建立加密桌面连接…");
-    } else painter.drawImage(viewport(),shown);
+    if (!shown.isNull()) {
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(viewport(),shown);
+    }
+    const auto message=notice();
+    if (message.isEmpty()) return;
+    painter.fillRect(rect(),QColor(10,17,28,183));
+    painter.setPen(Qt::white);
+    auto textFont=painter.font();
+    textFont.setPointSize(14);
+    painter.setFont(textFont);
+    painter.drawText(rect().adjusted(24,16,-24,-16),Qt::AlignCenter|Qt::TextWordWrap,message);
 }
 void Viewer::closeEvent(QCloseEvent *event) {
     event->accept();
@@ -214,7 +272,7 @@ void Viewer::key(QKeyEvent *e,bool down) {
         if (down) isFullScreen()?showNormal():showFullScreen();
         return;
     }
-    if (!connected || !e->nativeVirtualKey()) return;
+    if (!inputReady() || !e->nativeVirtualKey()) return;
     int vk=e->nativeVirtualKey();
     if (down) heldKeys.insert(vk); else heldKeys.remove(vk);
     auto mods=e->modifiers();
@@ -227,14 +285,14 @@ void Viewer::key(QKeyEvent *e,bool down) {
 void Viewer::keyPressEvent(QKeyEvent *e){key(e,true);}
 void Viewer::keyReleaseEvent(QKeyEvent *e){key(e,false);}
 void Viewer::mouseMoveEvent(QMouseEvent *e) {
-    if (!connected || shown.isNull()) return;
+    if (!inputReady()) return;
     auto view=viewport();
     if (view.width()<2 || view.height()<2) return;
     auto p=e->position().toPoint()-view.topLeft();
     LiSendMousePositionEvent(qBound(0,p.x(),view.width()-1),qBound(0,p.y(),view.height()-1),view.width(),view.height());
 }
 void Viewer::button(QMouseEvent *e,bool down) {
-    if (!connected || shown.isNull()) return;
+    if (!inputReady()) return;
     int b=e->button()==Qt::LeftButton?BUTTON_LEFT:e->button()==Qt::RightButton?BUTTON_RIGHT:e->button()==Qt::MiddleButton?BUTTON_MIDDLE:0;
     if (!b || (down&&!viewport().contains(e->position().toPoint()))) return;
     mouseMoveEvent(e);
@@ -243,5 +301,5 @@ void Viewer::button(QMouseEvent *e,bool down) {
 }
 void Viewer::mousePressEvent(QMouseEvent *e){button(e,true);}
 void Viewer::mouseReleaseEvent(QMouseEvent *e){button(e,false);}
-void Viewer::wheelEvent(QWheelEvent *e){if (connected) LiSendHighResScrollEvent(e->angleDelta().y());}
+void Viewer::wheelEvent(QWheelEvent *e){if (inputReady()) LiSendHighResScrollEvent(e->angleDelta().y());}
 

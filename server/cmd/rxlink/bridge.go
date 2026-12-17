@@ -184,7 +184,53 @@ func download(ctx context.Context, q *quic.Conn, viewer bool, flows []*flow) err
 	}
 }
 
-func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error) error {
+const (
+	hostReadyAck    byte = 1
+	desktopLocked   byte = 2
+	desktopUnlocked byte = 3
+)
+
+// The readiness byte is unchanged for older peers. Following bytes carry
+// state changes over the same authenticated stream, independently of video.
+func sendDesktopState(ctx context.Context, stream *quic.SendStream) {
+	defer stream.Close()
+	ticker := time.NewTicker(750 * time.Millisecond)
+	defer ticker.Stop()
+	var previous byte
+	for {
+		if state := desktopState(); state != 0 && state != previous {
+			_ = stream.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if _, err := stream.Write([]byte{state}); err != nil {
+				return
+			}
+			previous = state
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func receiveDesktopState(ctx context.Context, stream *quic.ReceiveStream, progress func(string)) {
+	stop := context.AfterFunc(ctx, func() { stream.CancelRead(0) })
+	defer stop()
+	var state [1]byte
+	for {
+		if _, err := io.ReadFull(stream, state[:]); err != nil {
+			return
+		}
+		switch state[0] {
+		case desktopLocked:
+			progress("locked")
+		case desktopUnlocked:
+			progress("unlocked")
+		}
+	}
+}
+
+func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, progress func(string)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var group sync.WaitGroup
@@ -219,6 +265,7 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error) 
 		run(func() error { return f.upload(q, viewer, byte(i)) })
 	}
 	run(func() error { return download(ctx, q, viewer, flows) })
+	var stateStream func()
 	if viewer {
 		for i, port := range tcpPorts {
 			l, err := net.Listen("tcp4", addr(true, port))
@@ -233,23 +280,25 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error) 
 			return err
 		}
 		var ack [1]byte
-		if _, err = io.ReadFull(stream, ack[:]); err != nil || ack[0] != 1 {
+		if _, err = io.ReadFull(stream, ack[:]); err != nil || ack[0] != hostReadyAck {
 			return errors.New("host did not become ready")
 		}
+		stateStream = func() { receiveDesktopState(ctx, stream, progress) }
 	} else {
 		run(func() error { return receiveTCP(ctx, q) })
 		stream, err := q.OpenUniStreamSync(ctx)
 		if err != nil {
 			return err
 		}
-		if _, err = stream.Write([]byte{1}); err != nil {
+		if _, err = stream.Write([]byte{hostReadyAck}); err != nil {
 			return err
 		}
-		_ = stream.Close()
+		stateStream = func() { sendDesktopState(ctx, stream) }
 	}
 	if err := ready(); err != nil {
 		return err
 	}
+	group.Go(stateStream)
 	select {
 	case err := <-failures:
 		return err

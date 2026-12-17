@@ -3,6 +3,8 @@
 #include <QSet>
 #include <QTimer>
 #include <QMutex>
+#include <QElapsedTimer>
+#include "gamestream.h"
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -11,10 +13,13 @@ class Viewer final : public QWidget {
 public:
     explicit Viewer(QWidget *owner);
     ~Viewer() override;
-    void begin(QByteArray pin);
+    void begin(QByteArray pin,StreamQuality quality);
     void stop();
     void present(QImage frame);
+    void setRemoteLocked(bool locked);
     std::function<void(QString)> finished;
+    std::function<void(QString)> progress;
+    std::function<void(QSize)> firstFrame;
     std::atomic<int> frames{0}, samples{0}, peak{0}, queued{0}, played{0};
     std::atomic<bool> connected{false};
     QImage currentFrame() const {return shown;}
@@ -32,11 +37,16 @@ private:
     void key(QKeyEvent *,bool);
     void button(QMouseEvent *,bool);
     void releaseInput();
+    bool inputReady() const;
+    void refreshFrame();
+    QString notice() const;
     QRect viewport() const;
     QSet<int> heldKeys,heldButtons;
     QImage pending,shown;
     QMutex mutex;
     QTimer refresh;
+    QElapsedTimer lastFrame,lastRecovery;
+    bool remoteLocked=false, recovering=false, stalled=false, audioAvailable=true;
     std::thread worker;
     std::atomic<bool> stopping{false}, starting{false};
 };

@@ -37,6 +37,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QProgressBar>
 #include <functional>
 #ifdef RX_PORTABLE
 #include "portable.h"
@@ -57,13 +59,22 @@ public:
         setMinimumSize(950,610);
         makeWorkspace();
         desktop.report=[this](QString text){status.setText(text);};
+        desktop.progress=[this](QString phase){setConnectionPhase(phase);};
+        desktop.connected=[this](QString mode,QSize size){
+            const auto elapsed=connectStarted.isValid()?QString(" · %1 秒")
+                .arg(connectStarted.elapsed()/1000.0,0,'f',1):QString();
+            endProgress();
+            status.setText(QString("已连接 · %1 · %2 × %3%4").arg(mode).arg(size.width()).arg(size.height()).arg(elapsed));
+        };
         desktop.ended=[this](QString id,QString reason){
+            endProgress();
             status.setText(reason);
             request("PATCH","/connections/"+id,deviceKey,{{"state","ended"}},[](int,const QJsonDocument &){});
         };
         connect(&devices,&QTableWidget::cellDoubleClicked,this,[this]{requestConnection();});
-        timer.setInterval(2300);
+        timer.setInterval(1700);
         connect(&timer, &QTimer::timeout, this, [this] { tick(); });
+        connect(&progressTimer,&QTimer::timeout,this,[this]{renderConnectionPhase();});
         loadReceiver();
         timer.start();
         QTimer::singleShot(0, this, [this] {
@@ -90,6 +101,7 @@ private:
     using Completion = std::function<void(int, const QJsonDocument &)>;
     Desktop desktop{this};
     QString waiting,ticket;
+    QString connectionPhase;
     bool accepting=false;
     QNetworkAccessManager network;
 #ifdef RX_PORTABLE
@@ -97,8 +109,8 @@ private:
 #else
     QSettings settings;
 #endif
-    QElapsedTimer lastRefresh, lastHeartbeat;
-    QTimer timer;
+    QElapsedTimer lastRefresh, lastHeartbeat, connectStarted;
+    QTimer timer,progressTimer;
     QUrl origin;
     // Child widgets that live by value must be destroyed before their parents.
     QStackedWidget pages, middle;
@@ -118,6 +130,11 @@ private:
     QLabel *localNumber=nullptr,*availability=nullptr,*heading=nullptr,*deviceInfo=nullptr,*detailCode=nullptr;
     QLabel *incomingText=nullptr,*listCount=nullptr,*emptyList=nullptr,*detailHint=nullptr;
     QWidget *incoming=nullptr,*accountTools=nullptr;
+    QWidget *connectionPanel=nullptr;
+    QLabel *connectionDetail=nullptr;
+    QPushButton *cancelConnection=nullptr;
+    QComboBox *quality=nullptr;
+    bool cancelRequested=false;
     QLineEdit *destination=nullptr;
     QPushButton *pauseButton=nullptr,*copyButton=nullptr,*connectButton=nullptr,*fileButton=nullptr;
     QPushButton *endButton=nullptr,*listButton=nullptr,*historyButton=nullptr,*codeButton=nullptr;
@@ -213,9 +230,9 @@ private:
         accountTools->hide();
 #ifdef RX_PORTABLE
         button(nav,"  网页唤起",[this]{toggleProtocol();},"nav",0xE71B);
-        nav->addWidget(ui::label("   便携版    0.4.0"));
+        nav->addWidget(ui::label("   便携版    " RX_VERSION));
 #else
-        nav->addWidget(ui::label("   Windows    0.4.0"));
+        nav->addWidget(ui::label("   Windows    " RX_VERSION));
 #endif
         body->addWidget(rail);
     }
@@ -304,6 +321,16 @@ private:
         layout->addLayout(copy);
         connectButton=button(layout,"连接桌面",[this]{requestConnection();},"primary",0xE7F4);
         connectButton->setMinimumHeight(44);
+        quality=new QComboBox;
+        quality->setAccessibleName("桌面画质");
+        quality->addItem("清晰 1080p");
+        quality->addItem("流畅 720p");
+        quality->setCurrentIndex(settings.value("viewer/smooth",false).toBool()?1:0);
+        connect(quality,&QComboBox::currentIndexChanged,this,[this](int index){settings.setValue("viewer/smooth",index==1);});
+        auto *qualityRow=new QHBoxLayout;
+        qualityRow->addWidget(ui::label("桌面画质"));
+        qualityRow->addWidget(quality,1);
+        layout->addLayout(qualityRow);
         receiveAction=button(layout,"暂停接收",[this]{toggleReceiver();});
         detailHint=ui::label("");
         detailHint->setWordWrap(true);
@@ -322,6 +349,24 @@ private:
         banner->hide();
         desktop.sharing=[this,banner](bool on){sharing=on;banner->setVisible(on);updateActions();};
         layout->addLayout(bar);
+        connectionPanel=new QWidget;
+        connectionPanel->setObjectName("connectionPanel");
+        auto *connection=new QHBoxLayout(connectionPanel);
+        connection->setContentsMargins(18,12,18,12);
+        auto *labels=new QVBoxLayout;
+        labels->addWidget(ui::label("正在连接","section"));
+        connectionDetail=ui::label("","hint");
+        connectionDetail->setWordWrap(true);
+        labels->addWidget(connectionDetail);
+        connection->addLayout(labels,1);
+        auto *progressBar=new QProgressBar;
+        progressBar->setRange(0,0);
+        progressBar->setTextVisible(false);
+        progressBar->setFixedSize(96,6);
+        connection->addWidget(progressBar);
+        cancelConnection=button(connection,"取消连接",[this]{decide("ended");});
+        layout->addWidget(connectionPanel);
+        connectionPanel->hide();
         incoming=new QWidget;
         incoming->setObjectName("incoming");
         auto *invite=new QHBoxLayout(incoming);
@@ -399,9 +444,10 @@ private:
     void updateActions()
     {
         const bool active=!desktop.session().isEmpty();
-        fileButton->setVisible(active);
-        endButton->setVisible((active && !sharing) || !waiting.isEmpty());
-        endButton->setText(active?"结束连接":"取消请求");
+        fileButton->setVisible(active && !connectStarted.isValid());
+        endButton->setVisible(active && !sharing && !connectStarted.isValid());
+        const int pollInterval=waiting.isEmpty()?1700:400;
+        if (timer.interval()!=pollInterval) timer.setInterval(pollInterval);
         const bool ready=!paused && lastHeartbeat.isValid() && lastHeartbeat.elapsed()<35000;
         availability->setText(paused?"已暂停接收":ready?"●  可以接收连接":"正在连接平台");
         availability->setStyleSheet(ready?"color:#0b815a;":"color:#627490;");
@@ -411,7 +457,27 @@ private:
         copyButton->setEnabled(!localCode.isEmpty() && ready);
         loginButton->setEnabled(!signing && !sharing && !accepting);
         codeButton->setEnabled(!access.isEmpty() && !deviceId.isEmpty() && !active && waiting.isEmpty() && !requesting);
+        quality->setEnabled(!active && waiting.isEmpty() && !requesting);
         renderDetails();
+    }
+
+    void setConnectionPhase(const QString &phase) {
+        if (!connectStarted.isValid()) return;
+        connectionPhase=phase;
+        status.setText(phase);
+        renderConnectionPhase();
+    }
+
+    void renderConnectionPhase() {
+        if (connectStarted.isValid())
+            connectionDetail->setText(QString("%1  ·  已用时 %2 秒").arg(connectionPhase).arg(connectStarted.elapsed()/1000));
+    }
+
+    void endProgress() {
+        connectStarted.invalidate();
+        connectionPanel->hide();
+        progressTimer.stop();
+        updateActions();
     }
 
     void copyLocal(){
@@ -661,6 +727,7 @@ private:
         accepting=false;
         ticket.clear();
         waiting.clear();
+        endProgress();
         ++generation;
         working = false;
         settings.remove(profile + "/refresh");
@@ -736,7 +803,7 @@ private:
             enrolling=true;
             updateActions();
             QJsonObject details{{"name",QSysInfo::machineHostName()},
-                    {"os",QSysInfo::prettyProductName()},{"version","0.4.0"}};
+                    {"os",QSysInfo::prettyProductName()},{"version",RX_VERSION}};
             if(!pendingReceiver.isEmpty())details.insert("receiver",QString::fromLatin1(pendingReceiver));
             request("POST",access.isEmpty()?"/receivers":"/devices",access,details,
                     [this](int code,const QJsonDocument &data) {
@@ -777,7 +844,7 @@ private:
             return;
         }
         if (deviceId.isEmpty() || !lastHeartbeat.isValid() || lastHeartbeat.elapsed() > 12000) {
-            request("POST","/devices/self/heartbeat",deviceKey,{{"version","0.4.0"},{"paused",paused}},[this,sentPaused=paused](int code,const QJsonDocument &data) {
+            request("POST","/devices/self/heartbeat",deviceKey,{{"version",RX_VERSION},{"paused",paused}},[this,sentPaused=paused](int code,const QJsonDocument &data) {
                 if(sentPaused!=paused){
                     working=false;
                     if(paused)request("POST","/devices/self/pause",deviceKey,{},[](int,const QJsonDocument &){});
@@ -789,7 +856,9 @@ private:
                     lastHeartbeat.invalidate();
                     updateActions();
                     if (code == 401) {
+                        waiting.clear();
                         desktop.stop();
+                        endProgress();
                         status.setText("设备已暂停或注销，恢复后将重试。注销设备请重新注册。");
                     } else {
                         message(code,data);
@@ -804,7 +873,8 @@ private:
             });
             return;
         }
-        sync();
+        if (!waiting.isEmpty()) pollEvents();
+        else sync();
     }
 
     void sync()
@@ -881,19 +951,26 @@ private:
                                 QApplication::alert(this);
                             }
                         }
-                        if (!desktop.session().isEmpty() && id==desktop.session() && state!="approved")
+                        if (!desktop.session().isEmpty() && id==desktop.session() && state!="approved") {
                             desktop.stop();
+                            endProgress();
+                            status.setText("远程连接已结束或授权已过期");
+                        }
                         if (!waiting.isEmpty() && id==waiting && state!="pending") {
                             waiting.clear();
-                            if (state=="approved" && !access.isEmpty()) desktop.start(origin.toString(),id,deviceKey,true);
-                            else status.setText("连接请求已拒绝或过期");
+                            if (state=="approved" && !access.isEmpty())
+                                desktop.start(origin.toString(),id,deviceKey,true,quality->currentIndex()==1?StreamQuality::Smooth:StreamQuality::Clear);
+                            else {
+                                endProgress();
+                                status.setText("连接请求已拒绝或过期");
+                            }
                         }
                     }
                     if(!offered){incoming->hide();incomingId.clear();}
                     updateActions();
                 } else {
                     message(code,data);
-                    if(code==401){desktop.stop();lastHeartbeat.invalidate();updateActions();}
+                    if(code==401){waiting.clear();desktop.stop();lastHeartbeat.invalidate();endProgress();}
                 }
             });
     }
@@ -1019,13 +1096,31 @@ private:
             for(const auto &d:deviceData)if(d.toObject()["id"].toString()==target)code=d.toObject()["code"].toString();
         }
         requesting=true;
+        cancelRequested=false;
+        connectStarted.start();
+        cancelConnection->setEnabled(true);
+        connectionPanel->show();
+        progressTimer.start(250);
+        setConnectionPhase("正在发送连接请求…");
         updateActions();
-        status.setText("正在发起连接…");
         const QJsonObject body=code.isEmpty()?QJsonObject{{"target",target}}:QJsonObject{{"code",code}};
         request("POST","/connections",deviceKey,body,[this](int rc,const QJsonDocument &data){
             requesting=false;
-            if(rc==201){waiting=data.object()["id"].toString();destination->clear();}
-            message(rc,data,"已发送请求，正在等待对方响应…");
+            if(cancelRequested){
+                if(rc==201)request("PATCH","/connections/"+data.object()["id"].toString(),deviceKey,{{"state","ended"}},[](int,const QJsonDocument &){});
+                endProgress();
+                status.setText("已取消连接");
+                return;
+            }
+            if(rc==201 && !data.object()["id"].toString().isEmpty()) {
+                waiting=data.object()["id"].toString();
+                destination->clear();
+                setConnectionPhase("正在等待对方响应…");
+            } else {
+                endProgress();
+                if(rc==201)status.setText("服务器未返回连接编号，请重试");
+                else message(rc,data);
+            }
             updateActions();
             tick();
         });
@@ -1107,6 +1202,12 @@ private:
 
     void decide(const QString &state)
     {
+        if (state=="ended" && requesting) {
+            cancelRequested=true;
+            cancelConnection->setEnabled(false);
+            setConnectionPhase("正在取消连接…");
+            return;
+        }
         const auto id = state=="ended" ? (waiting.isEmpty()?desktop.session():waiting) : selected(sessions);
         if (id.isEmpty()) {
             status.setText("请选择一条连接请求");
@@ -1128,7 +1229,7 @@ private:
                     "允许设备 "+sender+" 查看屏幕、收听声音、控制键鼠并交换文件？授权最长 15 分钟。",
                     QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
         }
-        if(state=="ended"){waiting.clear();desktop.stop();updateActions();}
+        if(state=="ended"){waiting.clear();desktop.stop();endProgress();}
         request("PATCH","/connections/"+id,deviceKey,{{"state",state}},
                 [this,id,state](int code,const QJsonDocument &data){
             if (state=="ended" && (code==204 || code==409)) status.setText("已结束远程连接");
