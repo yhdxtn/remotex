@@ -144,6 +144,7 @@ private:
         pane.path->setWordWrap(true);
         layout->addWidget(pane.path);
         pane.list=new QTreeWidget;
+        pane.list->setObjectName(other?"remoteFiles":"localFiles");
         pane.list->setHeaderLabels({"名称","大小","修改时间"});
         pane.list->setRootIsDecorated(false);
         pane.list->setUniformRowHeights(true);

@@ -955,7 +955,7 @@ private:
                         if (!desktop.session().isEmpty() && id==desktop.session() && state!="approved") {
                             desktop.stop();
                             endProgress();
-                            status.setText("远程连接已结束或授权已过期");
+                            status.setText(state=="expired"?"本次连接的授权已到期，可以重新连接。":"远程连接已结束。");
                         }
                         if (!waiting.isEmpty() && id==waiting && state!="pending") {
                             waiting.clear();
@@ -963,7 +963,10 @@ private:
                                 desktop.start(origin.toString(),id,deviceKey,true,quality->currentIndex()==1?StreamQuality::Smooth:StreamQuality::Clear);
                             else {
                                 endProgress();
-                                status.setText("连接请求已拒绝或过期");
+                                if (state=="denied") status.setText("被控端拒绝了连接请求。");
+                                else if (state=="expired") status.setText("连接请求已超时，请重试。");
+                                else if (state=="ended") status.setText("连接在画面建立前已结束，请重试。");
+                                else status.setText("无法继续连接，请重新登录后重试。");
                             }
                         }
                     }

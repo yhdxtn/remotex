@@ -55,7 +55,9 @@ void record(QString text) {
 
 class ToolsProbe {
 public:
-    ToolsProbe(Desktop &desktop,bool host,QString nonce):tools(desktop.tools),host(host),nonce(std::move(nonce)) {}
+    ToolsProbe(Desktop &desktop,bool host,QString nonce):tools(desktop.tools),host(host),nonce(std::move(nonce)) {
+        clipboardOk=this->nonce.isEmpty();
+    }
     ~ToolsProbe() {
         if (window) delete window;
         if (original && QApplication::clipboard()->text().contains(nonce)) {
@@ -65,9 +67,11 @@ public:
     }
     bool prepare() {
         if (!folder.isValid() || !QDir(folder.path()).mkdir("Upload")) return false;
-        original=std::make_unique<QMimeData>();
-        const auto *clipboard=QApplication::clipboard()->mimeData();
-        if (clipboard) for (const auto &type:clipboard->formats()) original->setData(type,clipboard->data(type));
+        if (!nonce.isEmpty()) {
+            original=std::make_unique<QMimeData>();
+            const auto *clipboard=QApplication::clipboard()->mimeData();
+            if (clipboard) for (const auto &type:clipboard->formats()) original->setData(type,clipboard->data(type));
+        }
         if (host) {
             if (!tools.shared.setRoot(folder.path())) return false;
             return write("return.bin",data('R'));
@@ -102,17 +106,53 @@ public:
             QApplication::clipboard()->setText(outbound);
             copy.restart();
         }
-        const auto trees=window->findChildren<QTreeWidget*>();
-        if (trees.size()!=2) return;
-        if (phase==0 && choose(trees[0],"Upload") && click("发送到远端 →")) phase=1;
+        auto *local=window->findChild<QTreeWidget*>("localFiles");
+        auto *remote=window->findChild<QTreeWidget*>("remoteFiles");
+        if (!local || !remote) return;
+        if (phase==0 && choose(local,"Upload") && click("发送到远端 →")) {
+            phase=1;
+            record("Upload started from local pane");
+        }
         if (phase==1 && window->findChild<QListWidget*>()->count()>=2 &&
-            choose(trees[1],"return.bin") && click("← 保存到本地")) phase=2;
+            choose(remote,"return.bin") && click("← 保存到本地")) {
+            phase=2;
+            record("Download started from remote pane");
+        }
         if (phase==2 && !filesOk && read("return (1).bin")==data('R') && read("return.bin")=="original") {
             filesOk=true;
             record("Downloaded file checksum verified; original preserved");
         }
     }
     bool passed() const {return clipboardOk && filesOk;}
+    QString details() const {
+        if (!window) return "file window closed";
+        QStringList labels;
+        for (auto *label:window->findChildren<QLabel*>()) labels.append(label->text());
+        return QString("file phase %1 · %2").arg(phase).arg(labels.join(" | "));
+    }
+    static int localFileTest(QApplication &app) {
+        QWidget shell;
+        Desktop receiver(&shell),sender(&shell);
+        ToolsProbe host(receiver,true,{}),viewer(sender,false,{});
+        receiver.tools.start(false);
+        sender.tools.start(true);
+        for (auto *desktop:{&receiver,&sender}) {
+            desktop->tools.setChannel(true);
+            desktop->tools.setUnlocked(true);
+        }
+        receiver.tools.send=[&](QJsonObject message){QTimer::singleShot(0,&shell,[&,message]{sender.tools.receive(message);});};
+        sender.tools.send=[&](QJsonObject message){QTimer::singleShot(0,&shell,[&,message]{receiver.tools.receive(message);});};
+        if (!host.prepare() || !viewer.prepare()) return 9;
+        QTimer tick;
+        QObject::connect(&tick,&QTimer::timeout,&app,[&]{
+            host.tick(&shell);
+            viewer.tick(&shell);
+            if (host.passed() && viewer.passed()) app.exit(0);
+        });
+        QTimer::singleShot(8000,&app,[&]{record(viewer.details());app.exit(10);});
+        tick.start(100);
+        return app.exec();
+    }
 private:
     static QByteArray data(char seed) {
         QByteArray result(FileShare::blockSize*2+37,Qt::Uninitialized);
@@ -175,6 +215,7 @@ public:
 };
 int main(int argc,char**argv){
     QApplication app(argc,argv);
+    if (app.arguments().contains("--local-files")) return ToolsProbe::localFileTest(app);
     QSslSocket::setActiveBackend("openssl");
     app.setOrganizationName("RemoteX-Lab");
     app.setApplicationName("TwoWindowsProbe");
