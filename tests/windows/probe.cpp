@@ -80,9 +80,10 @@ int main(int argc,char**argv){
     QFile cfg("probe.json");
     if (!cfg.open(QIODevice::ReadOnly))return 2;
     auto data=QJsonDocument::fromJson(cfg.readAll()).object();
-    if(!data["email"].toString().endsWith("@example.test") || data["peer"].toString().isEmpty()
-       || data["credential"].toString().isEmpty()) return 3;
     const bool host=data["host"].toBool();
+    const bool guest=host && data["guest"].toBool();
+    if(!data["email"].toString().endsWith("@example.test") || data["peer"].toString().isEmpty()
+       || (!guest && data["credential"].toString().isEmpty())) return 3;
     const auto origin=QString("https://remotex.astrogate.online");
     QString email=data["email"].toString();
     const auto profile="profiles/"+QString::fromLatin1(QCryptographicHash::hash(origin.toUtf8()+'\n'+email.toUtf8(),QCryptographicHash::Sha256).toHex());
@@ -92,18 +93,20 @@ int main(int argc,char**argv){
 #else
     QSettings settings;
 #endif
-    settings.setValue(profile+"/device",protectSecret(data["credential"].toString().toLatin1()));
+    if(!guest)settings.setValue(profile+"/device",protectSecret(data["credential"].toString().toLatin1()));
     settings.setValue("remember",false);
     Window w;
     w.show();
     w.server->setText(origin);
-    w.email->setText(email);
-    w.password->setText(data["password"].toString());
-    w.loginButton->click();
+    if(!guest){
+        w.email->setText(email);
+        w.password->setText(data["password"].toString());
+        w.loginButton->click();
+    }
     auto peer=data["peer"].toString();
     QString previous;
     bool passed=false;
-    bool clicked=false,started=false,pressed=false;
+    bool clicked=false,started=false,pressed=false,announced=false;
     QTimer tick;
     QElapsedTimer clock,live;
     clock.start();
@@ -114,11 +117,15 @@ int main(int argc,char**argv){
         if(clock.elapsed()>85000){record("timeout");app.exit(5);return;}
         if (!w.desktop.session().isEmpty()) started=true;
         if (started && w.desktop.session().isEmpty()){record("closed");app.exit((host?(pattern.mouse && pattern.keys && tone):passed)?0:4);return;}
-        if(host&&started&&w.status.text().contains("·")){
+        if(host && (started || (guest && announced))){
             if(!pattern.isVisible()){
                 pattern.setWindowFlag(Qt::WindowStaysOnTopHint);
                 pattern.showFullScreen();
+                pattern.raise();
                 pattern.activateWindow();
+            }
+            pattern.update();
+            if(started && !tone && w.status.text().contains("·")){
                 SDL_SetMainReady();
                 SDL_InitSubSystem(SDL_INIT_AUDIO);
                 SDL_AudioSpec spec{};spec.channels=2;spec.freq=48000;spec.format=AUDIO_S16SYS;spec.samples=1024;
@@ -126,7 +133,6 @@ int main(int argc,char**argv){
                 if(tone)SDL_PauseAudioDevice(tone,0);
                 record(QString("tone device %1").arg(tone));
             }
-            pattern.update();
             if(tone && SDL_GetQueuedAudioSize(tone)<48000){
                 short pcm[24000];
                 for(int i=0;i<12000;i++)pcm[i*2]=pcm[i*2+1]=int(1900*sin(2*3.14159265*664*i/48000));
@@ -161,12 +167,17 @@ int main(int argc,char**argv){
             }
         }
         if(clicked||w.deviceId.isEmpty()||w.working)return;
+        if(guest && !announced){
+            if(!w.access.isEmpty() || w.localCode.size()!=9){app.exit(7);return;}
+            record("signed-out receiver "+w.deviceId+" "+w.localCode);
+            announced=true;
+        }
         if(host&&data["reuse"].toBool()){
             clicked=true;
             record("use saved host trust; no host interaction");
             return;
         }
-        if(host&&data["trusted"].toBool()){
+        if(host&&!guest&&data["trusted"].toBool()){
             clicked=true;
             record("trust only designated test device once, no per-session approval");
             w.rememberTrust(peer);
@@ -174,6 +185,13 @@ int main(int argc,char**argv){
         }
         if(!host){
             if(clock.elapsed()<5500)return;
+            if(!data["code"].toString().isEmpty()){
+                record("connect by receiver code from signed-in client");
+                w.destination->setText(data["code"].toString());
+                w.codeButton->click();
+                clicked=true;
+                return;
+            }
             for(int i=0;i<w.devices.rowCount();++i)if(w.devices.item(i,0)->data(Qt::UserRole).toString()==peer){
                 w.devices.selectRow(i);clicked=true;
                 if(data["launch"].toBool()){
@@ -192,13 +210,16 @@ int main(int argc,char**argv){
             for(int i=0;i<w.sessionData.size();i++){
                 auto row=w.sessionData.at(i).toObject();
                 if(row["source_id"].toString()!=peer||row["state"].toString()!="pending")continue;
-                w.sessions.selectRow(i);
-                clicked=true;record("approve matching test client");
-                QTimer::singleShot(120,&w,[]{
-                    auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-                    if(box)box->button(QMessageBox::Yes)->click();
-                });
-                w.decide("approved");
+                if(row["id"].toString()!=w.incomingId || w.incomingPeer!=peer)continue;
+                if(guest && row["source_account"].toString()!=email)continue;
+                const auto choice=data["trusted"].toBool()?"允许并信任":"仅本次允许";
+                for(auto *button:w.incoming->findChildren<QPushButton*>()){
+                    if(button->text()!=choice || !button->isVisible())continue;
+                    clicked=true;
+                    record(QString("matched test requester, clicked ")+choice);
+                    button->click();
+                    break;
+                }
                 break;
             }
         }

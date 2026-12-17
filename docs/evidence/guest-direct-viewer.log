@@ -1,0 +1,20 @@
+22:36:27 connect by receiver code from signed-in client
+22:36:28 已发送请求，正在等待对方响应…
+22:36:31 正在协商安全连接…
+22:36:52 P2P · 正在启动桌面串流
+22:36:55 test pattern matched
+22:36:55 1280x720 frames=4 audio=0 peak=0 SDL_consumed=0
+22:36:55 1280x720 frames=8 audio=9120 peak=3767 SDL_consumed=8160
+22:36:56 1280x720 frames=23 audio=53760 peak=3767 SDL_consumed=52320
+22:36:57 1280x720 frames=38 audio=98880 peak=3767 SDL_consumed=97440
+22:36:58 1280x720 frames=53 audio=144000 peak=3767 SDL_consumed=142560
+22:36:58 1280x720 frames=56 audio=152640 peak=3767 SDL_consumed=151200
+22:36:59 1280x720 frames=71 audio=197760 peak=3767 SDL_consumed=196800
+22:37:00 1280x720 frames=85 audio=242880 peak=3767 SDL_consumed=241920
+22:37:01 1280x720 frames=101 audio=288000 peak=3767 SDL_consumed=286560
+22:37:01 1280x720 frames=104 audio=297120 peak=3767 SDL_consumed=295680
+22:37:02 1280x720 frames=119 audio=341760 peak=3767 SDL_consumed=340320
+22:37:03 1280x720 frames=134 audio=386880 peak=3767 SDL_consumed=385440
+22:37:04 ending
+22:37:06 已结束远程连接
+22:37:06 closed

@@ -2,6 +2,12 @@
 #include "desktop.h"
 #include <QRegularExpression>
 #include "transfers.h"
+#include "workspace.h"
+#include <QButtonGroup>
+#include <QDateTime>
+#include <QSignalBlocker>
+#include <QDialog>
+#include <QDialogButtonBox>
 
 #include <QApplication>
 #include <QClipboard>
@@ -41,44 +47,14 @@ public:
     Window()
     {
         setWindowTitle("RemoteX");
-        resize(1060, 660);
-        auto *layout = new QVBoxLayout(this);
-        auto *title = new QLabel("RemoteX");
-        title->setStyleSheet("font-size: 26px; font-weight: 700; color: #17675f; padding: 9px;");
 #ifdef RX_PORTABLE
         setWindowTitle("RemoteX · 便携版");
-        title->setText("RemoteX  ·  便携版");
-        auto *bar=new QHBoxLayout;
-        bar->addWidget(title,1);
-        addButton(bar,"网页唤起",[this]{
-            QSettings classes("HKEY_CURRENT_USER\\Software\\Classes",QSettings::NativeFormat);
-            const bool enable=!portable::owned(classes);
-            if(enable && (classes.childGroups().contains("remotex",Qt::CaseInsensitive) ||
-                    QSettings("HKEY_CLASSES_ROOT\\remotex",QSettings::NativeFormat).contains("shell/open/command/Default"))){
-                QMessageBox::information(this,"网页唤起","已有应用关联 remotex 链接，便携版不会覆盖。可直接在设备列表中连接。");
-                return;
-            }
-            if(QMessageBox::question(this,"网页唤起",enable?
-                "允许网页打开这份便携版？将为当前 Windows 用户注册 remotex 链接。仅在可信的固定目录启用。移动或删除前，请再次点击此按钮解除关联。":
-                "解除这份便携版的网页关联？仍可在设备列表连接。",
-                QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
-            status.setText(portable::updateProtocol(classes,enable)?
-                (enable?"已开启网页唤起":"已解除网页唤起"):"关联设置失败，请检查权限或已有的关联");
-        });
-        layout->addLayout(bar);
-#else
-        layout->addWidget(title);
 #endif
-        auto *banner=new QPushButton("本机已授权共享桌面、声音和键鼠    ·    点击立即停止共享",this);
-        banner->setStyleSheet("background:#a92b23;color:white;font-weight:bold;padding:10px;");
-        banner->hide();
-        layout->addWidget(banner);
-        desktop.sharing=[banner](bool on){banner->setVisible(on);};
-        connect(banner,&QPushButton::clicked,this,[this]{decide("ended");});
-        layout->addWidget(&pages);
-        layout->addWidget(&status);
-        status.setWordWrap(true);
-        makeLogin();
+        setObjectName("workspace");
+        setWindowIcon(ui::glyph(0xE7F4,QColor("#1763e4"),32));
+        setStyleSheet(ui::style());
+        resize(1090,680);
+        setMinimumSize(950,610);
         makeWorkspace();
         desktop.report=[this](QString text){status.setText(text);};
         desktop.ended=[this](QString id,QString reason){
@@ -88,8 +64,12 @@ public:
         connect(&devices,&QTableWidget::cellDoubleClicked,this,[this]{requestConnection();});
         timer.setInterval(2300);
         connect(&timer, &QTimer::timeout, this, [this] { tick(); });
-        if (remember->isChecked())
-            QTimer::singleShot(0, this, [this] { signIn(true); });
+        loadReceiver();
+        timer.start();
+        QTimer::singleShot(0, this, [this] {
+            if (remember->isChecked() && !signing && access.isEmpty()) signIn(true);
+            tick();
+        });
     }
 
     void handoff(const QString &url) {
@@ -97,10 +77,14 @@ public:
         if(!m.hasMatch())return;
         showNormal(); raise(); activateWindow();
         ticket=m.captured(1);
-        if(deviceId.isEmpty()) status.setText("请登录与网页相同的账号以连接设备");
+        if(access.isEmpty()) status.setText("请登录与网页相同的账号以连接设备");
         else tick();
     }
-    ~Window() override {desktop.stop();}
+    ~Window() override {
+        // Desktop is destroyed after the widgets referenced by its callback.
+        desktop.sharing={};
+        desktop.stop();
+    }
 
 private:
     using Completion = std::function<void(int, const QJsonDocument &)>;
@@ -116,7 +100,8 @@ private:
     QElapsedTimer lastRefresh, lastHeartbeat;
     QTimer timer;
     QUrl origin;
-    QStackedWidget pages;
+    // Child widgets that live by value must be destroyed before their parents.
+    QStackedWidget pages, middle;
     QLabel status, identity, loginFeedback;
     QLineEdit *server = nullptr, *email = nullptr, *password = nullptr, *search = nullptr;
     QCheckBox *remember = nullptr;
@@ -127,109 +112,353 @@ private:
     QString deviceId, profile;
     int generation = 0;
     bool working = false, requesting=false;
+    bool signing=false, paused=false, sharing=false, enrolling=false;
+    bool queuedLogin=false;
+    QString receiverPath, localCode, incomingId, incomingPeer;
+    QLabel *localNumber=nullptr,*availability=nullptr,*heading=nullptr,*deviceInfo=nullptr,*detailCode=nullptr;
+    QLabel *incomingText=nullptr,*listCount=nullptr,*emptyList=nullptr,*detailHint=nullptr;
+    QWidget *incoming=nullptr,*accountTools=nullptr;
+    QLineEdit *destination=nullptr;
+    QPushButton *pauseButton=nullptr,*copyButton=nullptr,*connectButton=nullptr,*fileButton=nullptr;
+    QPushButton *endButton=nullptr,*listButton=nullptr,*historyButton=nullptr,*codeButton=nullptr;
+    QPushButton *trustButton=nullptr,*backButton=nullptr,*receiveAction=nullptr;
+    QByteArray pendingReceiver;
+
+    QPushButton *button(QBoxLayout *layout, QString text, std::function<void()> action,
+                        const char *style="", ushort icon=0)
+    {
+        auto *item=new QPushButton(text);
+        item->setObjectName(style);
+        item->setCursor(Qt::PointingHandCursor);
+        if(icon) {
+            item->setIcon(ui::glyph(icon));
+            item->setIconSize(QSize(22,22));
+        }
+        connect(item,&QPushButton::clicked,this,std::move(action));
+        layout->addWidget(item);
+        return item;
+    }
 
     void makeLogin()
     {
         auto *page = new QWidget;
-        auto *box = new QVBoxLayout(page);
-        auto *form = new QWidget(page);
-        form->setMaximumWidth(520);
-        auto *layout = new QFormLayout(form);
-        layout->setRowWrapPolicy(QFormLayout::WrapAllRows);
-        layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-        layout->setVerticalSpacing(9);
-        box->addWidget(form);
-        box->addStretch();
-        form->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        auto *layout=ui::column(page,32,44);
+        layout->addWidget(ui::label("控制其他设备","heading"));
+        layout->addWidget(ui::label("登录后，输入设备码或选择设备即可连接。"));
+        layout->addSpacing(14);
         server = new QLineEdit(settings.value("server", "https://remotex.astrogate.online").toString());
+        server->setAccessibleName("平台地址");
         server->setPlaceholderText("https://remotex.astrogate.online");
         email = new QLineEdit(settings.value("email").toString());
-        email->setPlaceholderText("数字账号直接输入数字，或填写注册邮箱");
+        email->setPlaceholderText("数字账号或邮箱");
+        email->setAccessibleName("账号或邮箱");
+        email->setClearButtonEnabled(true);
         password = new QLineEdit;
         password->setEchoMode(QLineEdit::Password);
-        remember = new QCheckBox("在此 Windows 账号下保存登录会话");
+        password->setPlaceholderText("请输入密码");
+        password->setAccessibleName("密码");
+        remember = new QCheckBox("在这台电脑上保持登录");
         remember->setChecked(settings.value("remember", false).toBool());
-        loginButton = new QPushButton("登录");
-        loginButton->setMinimumHeight(38);
-        loginButton->setStyleSheet("QPushButton{background:#17675f;color:white;font-weight:600;border-radius:5px;}"
-                                   "QPushButton:pressed{background:#0e4944;}QPushButton:disabled{background:#54716f;}");
-        for (auto *field : {server, email, password})
-            field->setMinimumHeight(32);
+        layout->addWidget(ui::label("账号","section"));
+        layout->addWidget(email);
+        layout->addWidget(ui::label("密码","section"));
+        layout->addWidget(password);
+        layout->addWidget(remember);
+        loginButton=button(layout,"登录",[this]{signIn(false);},"primary");
+        loginButton->setMinimumHeight(44);
         loginFeedback.setTextFormat(Qt::PlainText);
         loginFeedback.setWordWrap(true);
-        loginFeedback.setMinimumHeight(38);
-        layout->addRow("平台地址", server);
-        layout->addRow("账号或邮箱", email);
-        layout->addRow("密码", password);
-        layout->addRow(remember);
-        layout->addRow(loginButton);
-        layout->addRow(&loginFeedback);
-        (email->text().isEmpty() ? email : password)->setFocus();
-        connect(email, &QLineEdit::returnPressed, this, [this] { password->setFocus(); });
-        connect(loginButton, &QPushButton::clicked, this, [this] { signIn(false); });
-        connect(password, &QLineEdit::returnPressed, this, [this] { signIn(false); });
+        layout->addWidget(&loginFeedback);
+        layout->addStretch();
+        layout->addWidget(server);
+        server->hide();
+        button(layout,"平台地址",[this]{server->setVisible(server->isHidden());},"plain");
+        connect(email,&QLineEdit::returnPressed,this,[this]{password->setFocus();});
+        connect(password,&QLineEdit::returnPressed,this,[this]{signIn(false);});
+        pages.addWidget(page);
+    }
+
+    void makeRail(QHBoxLayout *body)
+    {
+        auto *rail=new QWidget;
+        rail->setObjectName("rail");
+        rail->setFixedWidth(194);
+        auto *nav=ui::column(rail,15,26);
+        auto *brand=ui::label("  RemoteX","brand");
+        nav->addWidget(brand);
+        nav->addSpacing(16);
+        identity.setTextFormat(Qt::PlainText);
+        identity.setObjectName("section");
+        identity.setWordWrap(true);
+        identity.setMaximumWidth(162);
+        identity.setContentsMargins(10,0,0,0);
+        identity.setText("未登录");
+        nav->addWidget(&identity);
+        availability=ui::label("正在连接平台");
+        availability->setContentsMargins(10,0,0,0);
+        nav->addWidget(availability);
+        nav->addSpacing(12);
+        listButton=button(nav,"  远程桌面",[this]{home();},"nav",0xE7F4);
+        historyButton=button(nav,"  连接记录",[this]{middle.setCurrentIndex(2);},"nav",0xE81C);
+        auto *group=new QButtonGroup(this);
+        for(auto *item:{listButton,historyButton}){item->setCheckable(true);group->addButton(item);}
+        listButton->setChecked(true);
+        button(nav,"  授权管理",[this]{showGrants();},"nav",0xE72E);
+        nav->addStretch();
+        accountTools=new QWidget;
+        auto *account=ui::column(accountTools,0,0);
+        button(account,"  修改密码",[this]{changePassword();},"nav",0xE8D7);
+        button(account,"  退出登录",[this]{signOut();},"nav",0xE8AC);
+        nav->addWidget(accountTools);
+        accountTools->hide();
+#ifdef RX_PORTABLE
+        button(nav,"  网页唤起",[this]{toggleProtocol();},"nav",0xE71B);
+        nav->addWidget(ui::label("   便携版    0.4.0"));
+#else
+        nav->addWidget(ui::label("   Windows    0.4.0"));
+#endif
+        body->addWidget(rail);
+    }
+
+    void makeReceiver(QWidget *parent)
+    {
+        auto *layout=ui::column(parent,28,44);
+        layout->addWidget(ui::label("接收远程连接","heading"));
+        auto *computer=ui::label(QSysInfo::machineHostName());
+        computer->setWordWrap(true);
+        layout->addWidget(computer);
+        layout->addSpacing(14);
+        auto *summary=new QWidget;
+        summary->setObjectName("summary");
+        auto *card=ui::column(summary,20,24);
+        card->addWidget(ui::label("本机设备码","section"));
+        localNumber=ui::label("正在获取…","number");
+        localNumber->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        card->addWidget(localNumber);
+        copyButton=button(card,"复制设备码",[this]{copyLocal();},"",0xE8C8);
+        layout->addWidget(summary);
+        auto *hint=ui::label("把设备码发给对方。首次连接时，核对请求并选择允许方式。");
+        hint->setWordWrap(true);
+        layout->addWidget(hint);
+        layout->addStretch();
+        pauseButton=button(layout,"暂停接收",[this]{toggleReceiver();});
+        backButton=button(layout,"返回设备列表",[this]{home();},"plain");
+        backButton->hide();
+    }
+
+    void makeList(QWidget *page)
+    {
+        auto *layout=ui::column(page,18,28);
+        auto *actions=new QHBoxLayout;
+        actions->addWidget(ui::label("设备列表","heading"),1);
+        button(actions,"刷新",[this]{tick();},"plain",0xE72C);
+        layout->addLayout(actions);
+        search=new QLineEdit;
+        search->setClearButtonEnabled(true);
+        search->setPlaceholderText("搜索设备名称、设备码或 ID");
+        layout->addWidget(search);
+        connect(search,&QLineEdit::textChanged,this,[this]{renderDevices();});
+        listCount=ui::label("我的设备","section");
+        layout->addWidget(listCount);
+        configure(devices,{"设备","状态"});
+        devices.horizontalHeader()->hide();
+        devices.horizontalHeader()->setSectionResizeMode(1,QHeaderView::Fixed);
+        devices.setColumnWidth(1,65);
+        devices.verticalHeader()->setDefaultSectionSize(51);
+        devices.setIconSize({23,23});
+        connect(&devices,&QTableWidget::currentCellChanged,this,[this]{renderDetails();});
+        emptyList=ui::label("正在同步设备…");
+        emptyList->setAlignment(Qt::AlignCenter);
+        layout->addWidget(emptyList);
+        layout->addWidget(&devices,1);
+        button(layout,"查看本机设备码",[this]{middle.setCurrentIndex(0);},"plain");
+    }
+
+    void makeDetails()
+    {
+        auto *page=new QWidget;
+        auto *layout=ui::column(page,26,32);
+        layout->addWidget(ui::label("通过设备码连接","section"));
+        auto *row=new QHBoxLayout;
+        destination=new QLineEdit;
+        destination->setAccessibleName("对方设备码");
+        destination->setPlaceholderText("输入 9 位设备码");
+        destination->setClearButtonEnabled(true);
+        row->addWidget(destination,1);
+        codeButton=button(row,"连接",[this]{connectByCode();},"primary");
+        connect(destination,&QLineEdit::returnPressed,this,[this]{connectByCode();});
+        layout->addLayout(row);
+        layout->addSpacing(16);
+        heading=ui::label("选择设备","heading");
+        heading->setWordWrap(true);
+        layout->addWidget(heading);
+        deviceInfo=ui::label("");
+        deviceInfo->setWordWrap(true);
+        layout->addWidget(deviceInfo);
+        detailCode=ui::label("","number");
+        detailCode->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(detailCode);
+        auto *copy=new QHBoxLayout;
+        button(copy,"复制设备码",[this]{copySelected("code");},"",0xE8C8);
+        button(copy,"复制 ID",[this]{copySelected("id");});
+        layout->addLayout(copy);
+        connectButton=button(layout,"连接桌面",[this]{requestConnection();},"primary",0xE7F4);
+        connectButton->setMinimumHeight(44);
+        receiveAction=button(layout,"暂停接收",[this]{toggleReceiver();});
+        detailHint=ui::label("");
+        detailHint->setWordWrap(true);
+        layout->addWidget(detailHint);
+        layout->addStretch();
+        trustButton=button(layout,"信任此设备控制本机",[this]{trustDevice();},"plain");
         pages.addWidget(page);
     }
 
     void makeWorkspace()
     {
-        auto *page = new QWidget;
-        auto *layout = new QVBoxLayout(page);
-        auto *top = new QHBoxLayout;
-        top->addWidget(&identity, 1);
-        addButton(top, "复制本机 ID", [this] {
-            QApplication::clipboard()->setText(deviceId);
-            status.setText("已复制本机设备 ID");
-        });
-        addButton(top, "刷新", [this] { tick(); });
-        addButton(top, "改密码", [this] { changePassword(); });
-        addButton(top, "退出登录", [this] { signOut(); });
-        layout->addLayout(top);
-        search = new QLineEdit;
-        search->setPlaceholderText("搜索设备");
-        connect(search, &QLineEdit::textChanged, this, [this] { renderDevices(); });
-        layout->addWidget(search);
-        configure(devices, {"设备", "设备 ID", "状态", "系统", "版本"});
-        devices.horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
-        layout->addWidget(&devices, 2);
-        auto *deviceActions = new QHBoxLayout;
-        addButton(deviceActions,"连接桌面",[this] { requestConnection(); });
-        addButton(deviceActions,"复制设备 ID",[this] {
-            auto id=selected(devices);
-            if(!id.isEmpty()){QApplication::clipboard()->setText(id);status.setText("已复制设备 ID");}
-        });
-        addButton(deviceActions,"信任设备",[this] { trustDevice(); });
-        addButton(deviceActions,"查看授权",[this] { showGrants(); });
-        addButton(deviceActions,"逐次授权",[this] { grant(true); });
-        addButton(deviceActions,"撤销授权",[this] { grant(false); });
-        layout->addLayout(deviceActions);
-        layout->addWidget(new QLabel("连接审批"));
-        configure(sessions, {"方向", "设备", "状态"});
-        layout->addWidget(&sessions, 1);
-        auto *approval = new QHBoxLayout;
-        addButton(approval,"同意",[this] { decide("approved"); });
-        addButton(approval,"拒绝",[this] { decide("denied"); });
-        addButton(approval,"结束",[this] { decide("ended"); });
-        addButton(approval,"文件传输",[this] {
-            const auto id = selected(sessions);
-            for (const auto &value : sessionData) {
-                const auto item = value.toObject();
-                if (item.value("id").toString() == id && item.value("state").toString() == "approved") {
-                    showTransfers(this,origin,id,deviceId,deviceKey);
-                    return;
-                }
-            }
-            status.setText("请选择已获目标设备同意的连接授权。");
-        });
-        layout->addLayout(approval);
-        pages.addWidget(page);
+        auto *layout=ui::column(this,0,0);
+        layout->setSpacing(0);
+        auto *bar=new QHBoxLayout;
+        auto *banner=button(bar,"正在共享本机桌面、声音和键鼠   ·   点击停止共享",[this]{decide("ended");},"danger");
+        banner->hide();
+        desktop.sharing=[this,banner](bool on){sharing=on;banner->setVisible(on);updateActions();};
+        layout->addLayout(bar);
+        incoming=new QWidget;
+        incoming->setObjectName("incoming");
+        auto *invite=new QHBoxLayout(incoming);
+        invite->setContentsMargins(18,14,18,14);
+        incomingText=ui::label("","section");
+        incomingText->setWordWrap(true);
+        invite->addWidget(incomingText,1);
+        button(invite,"拒绝",[this]{respond("denied");});
+        button(invite,"仅本次允许",[this]{respond("approved");},"primary");
+        button(invite,"允许并信任",[this]{respond("approved",true);});
+        layout->addWidget(incoming);
+        incoming->hide();
+        auto *body=new QHBoxLayout;
+        body->setSpacing(0);
+        makeRail(body);
+        middle.setObjectName("list");
+        auto *hostPage=new QWidget;
+        makeReceiver(hostPage);
+        middle.addWidget(hostPage);
+        auto *list=new QWidget;
+        makeList(list);
+        middle.addWidget(list);
+        auto *history=new QWidget;
+        auto *log=ui::column(history,16,30);
+        log->addWidget(ui::label("连接记录","heading"));
+        configure(sessions,{"方向","设备","状态"});
+        for(int i:{0,2})sessions.horizontalHeader()->setSectionResizeMode(i,QHeaderView::ResizeToContents);
+        log->addWidget(&sessions);
+        middle.addWidget(history);
+        body->addWidget(&middle,11);
+        makeLogin();
+        makeDetails();
+        body->addWidget(&pages,12);
+        layout->addLayout(body,1);
+        auto *bottom=new QHBoxLayout;
+        bottom->setContentsMargins(0,4,12,4);
+        status.setWordWrap(true);
+        status.setTextFormat(Qt::PlainText);
+        status.setObjectName("status");
+        bottom->addWidget(&status,1);
+        fileButton=button(bottom,"文件传输",[this]{
+            if(!desktop.session().isEmpty())showTransfers(this,origin,desktop.session(),deviceId,deviceKey);
+        },"",0xE8B7);
+        endButton=button(bottom,"结束连接",[this]{decide("ended");},"danger");
+        layout->addLayout(bottom);
+        updateActions();
     }
 
-    void addButton(QHBoxLayout *layout, const QString &text, std::function<void()> action)
+    void home(){
+        listButton->setChecked(true);
+        middle.setCurrentIndex(access.isEmpty()?0:1);
+        pages.setCurrentIndex(access.isEmpty()?0:1);
+        accountTools->setVisible(!access.isEmpty());
+        backButton->setVisible(!access.isEmpty());
+        listButton->setText(access.isEmpty()?"  远程桌面":"  设备列表");
+    }
+
+#ifdef RX_PORTABLE
+    void toggleProtocol()
     {
-        auto *button = new QPushButton(text);
-        layout->addWidget(button);
-        connect(button, &QPushButton::clicked, this, std::move(action));
+        QSettings classes("HKEY_CURRENT_USER\\Software\\Classes",QSettings::NativeFormat);
+        const bool enable=!portable::owned(classes);
+        if(enable && (classes.childGroups().contains("remotex",Qt::CaseInsensitive) ||
+            QSettings("HKEY_CLASSES_ROOT\\remotex",QSettings::NativeFormat).contains("shell/open/command/Default"))){
+            status.setText("其他应用已关联网页链接，仍可在设备列表中连接。");
+            return;
+        }
+        if(QMessageBox::question(this,"网页唤起",enable?
+            "为当前 Windows 用户注册这份便携版？请在移动或删除前解除关联。":"解除这份便携版的网页关联？",
+            QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes)
+            status.setText(portable::updateProtocol(classes,enable)?(enable?"已开启网页唤起":"已解除网页唤起"):"关联设置失败");
+    }
+#endif
+
+    void updateActions()
+    {
+        const bool active=!desktop.session().isEmpty();
+        fileButton->setVisible(active);
+        endButton->setVisible((active && !sharing) || !waiting.isEmpty());
+        endButton->setText(active?"结束连接":"取消请求");
+        const bool ready=!paused && lastHeartbeat.isValid() && lastHeartbeat.elapsed()<35000;
+        availability->setText(paused?"已暂停接收":ready?"●  可以接收连接":"正在连接平台");
+        availability->setStyleSheet(ready?"color:#0b815a;":"color:#627490;");
+        localNumber->setText(localCode.isEmpty()?QString(paused?"接收已暂停":"正在获取…"):ui::formatted(localCode));
+        pauseButton->setText(paused?"恢复接收":"暂停接收");
+        receiveAction->setText(pauseButton->text());
+        copyButton->setEnabled(!localCode.isEmpty() && ready);
+        loginButton->setEnabled(!signing && !sharing && !accepting);
+        codeButton->setEnabled(!access.isEmpty() && !deviceId.isEmpty() && !active && waiting.isEmpty() && !requesting);
+        renderDetails();
+    }
+
+    void copyLocal(){
+        if(localCode.isEmpty())return;
+        QApplication::clipboard()->setText(localCode);
+        status.setText("已复制本机设备码");
+    }
+
+    void toggleReceiver(){
+        paused=!paused;
+        settings.setValue(receiverPath+"/paused",paused);
+        lastHeartbeat.invalidate();
+        incoming->hide();
+        incomingId.clear();
+        if(paused){
+            if(sharing)desktop.stop();
+            status.setText("已暂停接收远程请求");
+            if(!deviceKey.isEmpty())request("POST","/devices/self/pause",deviceKey,{},[this](int code,const QJsonDocument &data){
+                if(code!=204)message(code,data);
+            });
+        }else{
+            status.setText("正在恢复接收…");
+            tick();
+        }
+        updateActions();
+    }
+
+    static QString profileFor(const QUrl &url,const QString &account){
+        return "profiles/"+QString::fromLatin1(QCryptographicHash::hash(url.toEncoded()+'\n'+account.toUtf8(),QCryptographicHash::Sha256).toHex());
+    }
+
+    void loadReceiver(){
+        origin=QUrl(server->text().trimmed());
+        origin.setPath({});
+        receiverPath=profileFor(origin,"#receiver");
+        paused=settings.value(receiverPath+"/paused",false).toBool();
+        profile=settings.value(receiverPath+"/active",receiverPath).toString();
+        if(profile==receiverPath && !email->text().isEmpty()){
+            auto old=profileFor(origin,email->text().trimmed().toLower());
+            if(settings.contains(old+"/device"))profile=old;
+        }
+        deviceKey=unprotectSecret(settings.value(profile+"/device").toByteArray());
+        if(settings.contains(profile+"/device") && deviceKey.isEmpty()){
+            paused=true;
+            status.setText("无法解密本机凭证，请使用原 Windows 用户和便携目录。");
+        }
+        updateActions();
     }
 
     static void configure(QTableWidget &table, const QStringList &columns)
@@ -240,14 +469,15 @@ private:
         table.setSelectionBehavior(QAbstractItemView::SelectRows);
         table.setSelectionMode(QAbstractItemView::SingleSelection);
         table.setEditTriggers(QAbstractItemView::NoEditTriggers);
-        table.setAlternatingRowColors(true);
+        table.setShowGrid(false);
+        table.setTextElideMode(Qt::ElideRight);
         table.verticalHeader()->hide();
     }
 
     void request(const QByteArray &method, const QString &path, const QByteArray &credential,
-                 const QJsonObject &body, Completion completed)
+                 const QJsonObject &body, Completion completed, const QUrl &endpoint={})
     {
-        QUrl url = origin;
+        QUrl url = endpoint.isEmpty()?origin:endpoint;
         const auto parts = path.split('?');
         url.setPath("/api" + parts.first());
         if (parts.size() > 1)
@@ -258,6 +488,8 @@ private:
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
         if (!credential.isEmpty())
             req.setRawHeader("Authorization", "Bearer " + credential);
+        if(path=="/connections" && method=="POST")
+            req.setRawHeader("X-RemoteX-Access",access);
         auto *reply = network.sendCustomRequest(req, method, QJsonDocument(body).toJson(QJsonDocument::Compact));
         const int current = generation;
         QTimer::singleShot(12000, reply, [reply] {
@@ -283,7 +515,9 @@ private:
         const auto key = document.object().value("error").toString();
         const QHash<QString,QString> errors{
             {"invalid_credentials","账号或密码错误"}, {"device_grant_required","目标设备尚未授权本机"},
-            {"target_offline","目标设备离线"}, {"request_already_open","已有等待中的请求或有效授权"},
+            {"target_offline","设备码无效或对方未在线"}, {"request_already_open","已有等待中的请求或有效授权"},
+            {"controller_login_required","请重新登录后再发起控制"},
+            {"device_limit_or_account_disabled","设备绑定失败，请检查账号状态和设备数量"},
             {"transition_unavailable","该请求已失效，或这台设备无权执行此操作"},
             {"try_again_later","请求频率过高，请稍后重试"},
         };
@@ -301,7 +535,7 @@ private:
 
     void setLoginPending(bool pending)
     {
-        working = pending;
+        signing = pending;
         for (auto *field : {server, email, password})
             field->setReadOnly(pending);
         remember->setEnabled(!pending);
@@ -311,13 +545,14 @@ private:
 
     void signIn(bool automatic)
     {
-        if (working)
+        if (signing || !access.isEmpty() || sharing || accepting)
             return;
-        origin = QUrl(server->text().trimmed());
-        if (!origin.isValid() || origin.scheme() != "https" || origin.host().isEmpty() ||
-            !origin.userInfo().isEmpty() || origin.hasQuery() || origin.hasFragment() ||
-            (!origin.path().isEmpty() && origin.path() != "/")) {
+        QUrl endpoint(server->text().trimmed());
+        if (!endpoint.isValid() || endpoint.scheme() != "https" || endpoint.host().isEmpty() ||
+            !endpoint.userInfo().isEmpty() || endpoint.hasQuery() || endpoint.hasFragment() ||
+            (!endpoint.path().isEmpty() && endpoint.path() != "/")) {
             loginNotice("请输入有效的 HTTPS 平台地址，例如 https://remotex.astrogate.online");
+            server->show();
             server->setFocus();
             return;
         }
@@ -327,10 +562,15 @@ private:
             (account.isEmpty() ? email : password)->setFocus();
             return;
         }
-        origin.setPath({});
-        const auto identityBytes = origin.toEncoded() + '\n' + account.toUtf8();
-        profile = "profiles/" + QString::fromLatin1(QCryptographicHash::hash(identityBytes, QCryptographicHash::Sha256).toHex());
-        auto saved = unprotectSecret(settings.value(profile + "/refresh").toByteArray());
+        endpoint.setPath({});
+        if(enrolling && !automatic){
+            queuedLogin=true;
+            setLoginPending(true);
+            loginNotice("正在注册本机，随后自动登录…",false);
+            return;
+        }
+        const auto loginProfile=profileFor(endpoint,account);
+        auto saved = unprotectSecret(settings.value(loginProfile + "/refresh").toByteArray());
         if (automatic && saved.isEmpty())
             return;
         status.clear();
@@ -340,14 +580,14 @@ private:
           ? QJsonObject{{"refresh_token", QString::fromLatin1(saved)}}
           : QJsonObject{{"email", account}, {"password", password->text()}};
         request("POST", automatic ? "/auth/refresh" : "/auth/login", {}, body,
-                [this, automatic](int code, const QJsonDocument &data) {
+                [this, automatic, loginProfile,endpoint](int code, const QJsonDocument &data) {
             setLoginPending(false);
             if (code == 401) {
                 password->clear();
                 if (automatic)
-                    settings.remove(profile + "/refresh");
+                    settings.remove(loginProfile + "/refresh");
                 loginNotice(automatic ? "登录已过期，请重新输入密码。"
-                    : "账号或密码错误。请使用当前账号，数字账号无需加邮箱后缀。改名后旧邮箱已失效。");
+                    : "账号或密码错误，请核对后重试。");
                 password->setFocus();
                 return;
             }
@@ -368,6 +608,16 @@ private:
             password->clear();
             loginFeedback.clear();
             loginFeedback.setStyleSheet({});
+            if(sharing || accepting){loginNotice("请先停止本机共享。");return;}
+            ++generation;
+            working=false;
+            const auto oldOrigin=origin;
+            const auto priorDevice=deviceKey;
+            const bool claimGuest=profile==receiverPath && origin==endpoint && !priorDevice.isEmpty();
+            origin=endpoint;
+            receiverPath=profileFor(origin,"#receiver");
+            paused=settings.value(receiverPath+"/paused",false).toBool();
+            profile=loginProfile;
             applyTokens(data.object());
             settings.setValue("server", origin.toString());
             settings.setValue("remember", remember->isChecked());
@@ -376,10 +626,20 @@ private:
             else
                 settings.remove("email");
             deviceKey = unprotectSecret(settings.value(profile + "/device").toByteArray());
-            pages.setCurrentIndex(1);
-            timer.start();
+            pendingReceiver=claimGuest && deviceKey.isEmpty()?priorDevice:QByteArray{};
+            if(!priorDevice.isEmpty() && deviceKey!=priorDevice && pendingReceiver.isEmpty())
+                request("POST","/devices/self/pause",priorDevice,{},[](int,const QJsonDocument &){},oldOrigin);
+            if(!deviceKey.isEmpty())settings.setValue(receiverPath+"/active",profile);
+            deviceId.clear();
+            localCode.clear();
+            lastHeartbeat.invalidate();
+            incomingId.clear();
+            incoming->hide();
+            sessionData={};
+            home();
+            updateActions();
             tick();
-        });
+        },endpoint);
     }
 
     void applyTokens(const QJsonObject &data)
@@ -396,30 +656,34 @@ private:
 
     void clearSession()
     {
-        desktop.stop();
+        if(!sharing)desktop.stop();
         requesting=false;
         accepting=false;
         ticket.clear();
         waiting.clear();
         ++generation;
         working = false;
-        timer.stop();
         settings.remove(profile + "/refresh");
         access.clear();
         refresh.clear();
-        deviceKey.clear();
-        deviceId.clear();
+        if(!remember->isChecked())email->clear();
+        pendingReceiver.clear();
+        if(deviceKey.isEmpty())loadReceiver();
+        identity.setText("未登录");
+        search->clear();
+        destination->clear();
         deviceData = {};
         sessionData = {};
         renderDevices();
         renderSessions();
-        pages.setCurrentIndex(0);
+        home();
+        updateActions();
+        tick();
     }
 
     void signOut()
     {
-        if (working)
-            return;
+        if (working){QTimer::singleShot(200,this,[this]{if(!access.isEmpty())signOut();});return;}
         working = true;
         request("POST", "/auth/logout", access, {}, [this](int code, const QJsonDocument &data) {
             clearSession();
@@ -429,8 +693,7 @@ private:
 
     void changePassword()
     {
-        if (working)
-            return;
+        if (working){QTimer::singleShot(200,this,[this]{if(!access.isEmpty())changePassword();});return;}
         bool ok = false;
         const auto current = QInputDialog::getText(this,"修改密码","当前密码",QLineEdit::Password,{},&ok);
         if (!ok)
@@ -450,10 +713,11 @@ private:
 
     void tick()
     {
-        if (working || access.isEmpty())
+        if (working || signing || (paused && access.isEmpty()) || origin.scheme()!="https" || origin.host().isEmpty() ||
+            !origin.userInfo().isEmpty() || origin.hasQuery() || origin.hasFragment())
             return;
         working = true;
-        if (lastRefresh.elapsed() > 8 * 60 * 1000) {
+        if (!access.isEmpty() && lastRefresh.elapsed() > 8 * 60 * 1000) {
             request("POST","/auth/refresh",{},{{"refresh_token",QString::fromLatin1(refresh)}},
                     [this](int code,const QJsonDocument &data) {
                 working = false;
@@ -469,27 +733,61 @@ private:
             return;
         }
         if (deviceKey.isEmpty()) {
-            request("POST","/devices",access,{{"name",QSysInfo::machineHostName()},
-                    {"os",QSysInfo::prettyProductName()},{"version","0.3.1"}},
+            enrolling=true;
+            updateActions();
+            QJsonObject details{{"name",QSysInfo::machineHostName()},
+                    {"os",QSysInfo::prettyProductName()},{"version","0.4.0"}};
+            if(!pendingReceiver.isEmpty())details.insert("receiver",QString::fromLatin1(pendingReceiver));
+            request("POST",access.isEmpty()?"/receivers":"/devices",access,details,
                     [this](int code,const QJsonDocument &data) {
                 working = false;
+                enrolling=false;
+                if(queuedLogin){
+                    queuedLogin=false;
+                    QTimer::singleShot(0,this,[this]{setLoginPending(false);signIn(false);});
+                }
+                updateActions();
                 if (code != 201) {
                     message(code,data);
                     return;
                 }
                 deviceKey = data.object().value("credential").toString().toLatin1();
                 const auto sealed = protectSecret(deviceKey);
-                if (!sealed.isEmpty())
-                    settings.setValue(profile + "/device", sealed);
+                if(sealed.isEmpty()){
+                    status.setText("Windows 无法保存设备凭证，请检查当前用户权限。");
+                    return;
+                }
+                if(!pendingReceiver.isEmpty()){
+                    settings.beginGroup(receiverPath+"/trusted");
+                    QMap<QString,QVariant> grants;
+                    for(const auto &key:settings.allKeys())grants.insert(key,settings.value(key));
+                    settings.endGroup();
+                    for(auto it=grants.cbegin();it!=grants.cend();++it)settings.setValue(profile+"/trusted/"+it.key(),it.value());
+                    settings.remove(receiverPath+"/device");
+                    settings.remove(receiverPath+"/trusted");
+                    pendingReceiver.clear();
+                }
+                settings.setValue(profile+"/device",sealed);
+                settings.setValue(receiverPath+"/active",profile);
+                settings.sync();
+                if(settings.status()!=QSettings::NoError)status.setText("设备设置保存失败，请检查目录权限。");
                 lastHeartbeat.invalidate();
                 tick();
             });
             return;
         }
         if (deviceId.isEmpty() || !lastHeartbeat.isValid() || lastHeartbeat.elapsed() > 12000) {
-            request("POST","/devices/self/heartbeat",deviceKey,{},[this](int code,const QJsonDocument &data) {
+            request("POST","/devices/self/heartbeat",deviceKey,{{"version","0.4.0"},{"paused",paused}},[this,sentPaused=paused](int code,const QJsonDocument &data) {
+                if(sentPaused!=paused){
+                    working=false;
+                    if(paused)request("POST","/devices/self/pause",deviceKey,{},[](int,const QJsonDocument &){});
+                    else tick();
+                    return;
+                }
                 if (code != 200) {
                     working = false;
+                    lastHeartbeat.invalidate();
+                    updateActions();
                     if (code == 401) {
                         desktop.stop();
                         status.setText("设备已暂停或注销，恢复后将重试。注销设备请重新注册。");
@@ -499,7 +797,9 @@ private:
                     return;
                 }
                 deviceId = data.object().value("id").toString();
+                localCode=data.object()["code"].toString();
                 lastHeartbeat.restart();
+                updateActions();
                 sync();
             });
             return;
@@ -509,6 +809,7 @@ private:
 
     void sync()
     {
+        if(access.isEmpty()){pollEvents();return;}
         request("GET","/devices?source="+deviceId,access,{},[this](int code,const QJsonDocument &data) {
             if (code != 200) {
                 working = false;
@@ -517,8 +818,10 @@ private:
                 message(code,data);
                 return;
             }
-            deviceData = data.array();
-            renderDevices();
+            if(deviceData!=data.array()){
+                deviceData = data.array();
+                renderDevices();
+            }
             if(!ticket.isEmpty()){
                 const QString raw=ticket;
                 ticket.clear();
@@ -530,16 +833,24 @@ private:
                 });
                 return;
             }
+            pollEvents();
+        });
+    }
+
+    void pollEvents(){
             request("GET","/devices/self/events",deviceKey,{},[this](int code,const QJsonDocument &data) {
                 working = false;
                 if (code == 200) {
-                    sessionData = data.array();
-                    renderSessions();
+                    if(sessionData!=data.array()){
+                        sessionData = data.array();
+                        renderSessions();
+                    }
+                    bool offered=false;
                     for (const auto &entry : sessionData) {
                         const auto record=entry.toObject();
                         const auto id=record.value("id").toString();
                         const auto state=record.value("state").toString();
-                        if(state=="pending" && record["target_id"].toString()==deviceId && !accepting &&
+                        if(state=="pending" && (incomingId.isEmpty() || incomingId==id) && record["target_id"].toString()==deviceId && !accepting && !paused && !signing && !offered &&
                            desktop.session().isEmpty() && waiting.isEmpty() && !requesting){
                             auto marker=record["trust_id"].toString();
                             auto source=record["source_id"].toString();
@@ -550,29 +861,41 @@ private:
                                     [this,id,source,marker](int rc,const QJsonDocument &doc){
                                         accepting=false;
                                         if(rc!=204){message(rc,doc);return;}
-                                        if(!desktop.session().isEmpty()||unprotectSecret(settings.value(trustKey(source)).toByteArray())!=marker.toUtf8()){
+                                        if(paused || !desktop.session().isEmpty()||unprotectSecret(settings.value(trustKey(source)).toByteArray())!=marker.toUtf8()){
                                             request("PATCH","/connections/"+id,deviceKey,{{"state","ended"}},[](int,const QJsonDocument &){});
                                             return;
                                         }
                                         showNormal();raise();
                                         desktop.start(origin.toString(),id,deviceKey,false);
+                                        updateActions();
                                     });
                                 return;
+                            }
+                            offered=true;
+                            if(incomingId!=id){
+                                incomingId=id;
+                                incomingPeer=source;
+                                incomingText->setText(QString("%1 · %2（%3）请求查看屏幕、听取声音、操作键鼠和交换文件。\n信任后，这台设备再次连接将自动获准。")
+                                    .arg(record["source_account"].toString(),record["source_name"].toString(),ui::formatted(record["source_code"].toString())));
+                                incoming->show();
+                                QApplication::alert(this);
                             }
                         }
                         if (!desktop.session().isEmpty() && id==desktop.session() && state!="approved")
                             desktop.stop();
                         if (!waiting.isEmpty() && id==waiting && state!="pending") {
                             waiting.clear();
-                            if (state=="approved") desktop.start(origin.toString(),id,deviceKey,true);
+                            if (state=="approved" && !access.isEmpty()) desktop.start(origin.toString(),id,deviceKey,true);
                             else status.setText("连接请求已拒绝或过期");
                         }
                     }
+                    if(!offered){incoming->hide();incomingId.clear();}
+                    updateActions();
                 } else {
                     message(code,data);
+                    if(code==401){desktop.stop();lastHeartbeat.invalidate();updateActions();}
                 }
             });
-        });
     }
 
     static QString selected(const QTableWidget &table)
@@ -596,18 +919,62 @@ private:
 
     void renderDevices()
     {
-        const auto prior = selected(devices);
+        QSignalBlocker block(&devices);
+        const auto prior=selected(devices);
+        const auto filter=search->text().trimmed();
         devices.setRowCount(0);
-        for (const auto &entry : deviceData) {
-            const auto d = entry.toObject();
-            const auto id = d.value("id").toString();
-            const auto name = d.value("name").toString();
-            if (!name.contains(search->text(),Qt::CaseInsensitive) && !id.contains(search->text()))
-                continue;
-            addRow(devices,id,{id == deviceId ? name+"（本机）" : name,id,
-               d.value("online").toBool() ? "在线" : "离线",
-               d.value("os").toString(),d.value("version").toString()},prior);
+        int online=0, firstPeer=-1;
+        for(const auto &entry:deviceData){
+            const auto d=entry.toObject();
+            const auto id=d["id"].toString();
+            const auto name=d["name"].toString();
+            const bool active=d["online"].toBool();
+            if(active)++online;
+            if(!name.contains(filter,Qt::CaseInsensitive) && !id.contains(filter) &&
+                !d["code"].toString().contains(QString(filter).remove(' ')))continue;
+            const int row=devices.rowCount();
+            if(firstPeer<0 && active && id!=deviceId)firstPeer=row;
+            addRow(devices,id,{id==deviceId?name+"（本机）":name,active?"在线":"离线"},prior);
+            auto *item=devices.item(row,0);
+            item->setIcon(ui::glyph(0xE7F4,active?QColor("#1763e4"):QColor("#8290a4"),23));
+            item->setToolTip(name+"\n"+id);
+            devices.item(row,1)->setForeground(active?QColor("#08815a"):QColor("#72839a"));
         }
+        if(devices.currentRow()<0 && devices.rowCount())devices.selectRow(qMax(0,firstPeer));
+        listCount->setText(QString("我的设备    %1 / %2 在线").arg(online).arg(deviceData.size()));
+        emptyList->setText(filter.isEmpty()?"正在同步设备…":"没有找到匹配设备");
+        emptyList->setVisible(!devices.rowCount());
+        renderDetails();
+    }
+
+    QJsonObject selectedDevice() const{
+        const auto id=selected(devices);
+        for(const auto &entry:deviceData)if(entry.toObject()["id"].toString()==id)return entry.toObject();
+        return {};
+    }
+
+    void copySelected(const QString &key){
+        const auto value=selectedDevice()[key].toString();
+        if(value.isEmpty()){status.setText("请先选择设备");return;}
+        QApplication::clipboard()->setText(value);
+        status.setText(key=="code"?"已复制设备码":"已复制设备 ID");
+    }
+
+    void renderDetails(){
+        const auto d=selectedDevice();
+        const auto id=d["id"].toString();
+        const bool self=!id.isEmpty() && id==deviceId;
+        heading->setText(id.isEmpty()?"选择设备":d["name"].toString());
+        deviceInfo->setText(id.isEmpty()?"":QString("%1   ·   %2   ·   v%3").arg(self?"本机":d["online"].toBool()?"在线":"离线",d["os"].toString(),d["version"].toString()));
+        detailCode->setText(ui::formatted(d["code"].toString()));
+        connectButton->setVisible(!self && !id.isEmpty());
+        connectButton->setEnabled(codeButton->isEnabled() && !self && d["online"].toBool());
+        trustButton->setVisible(!self && !id.isEmpty());
+        receiveAction->setVisible(self);
+        if(id.isEmpty())detailHint->setText("选择列表中的设备，或输入对方设备码。");
+        else if(self)detailHint->setText("这是本机。输入对方的设备码即可发起连接。");
+        else if(!d["online"].toBool())detailHint->setText("对方离线，请在对方电脑打开 RemoteX。");
+        else detailHint->setText("首次连接需要对方同意。已信任本机的设备可以直接连接。");
     }
 
     void renderSessions()
@@ -619,44 +986,48 @@ private:
             const auto s = entry.toObject();
             const bool inbound = s.value("target_id").toString() == deviceId;
             const auto peer = s.value(inbound ? "source_id" : "target_id").toString();
-            auto name = peer;
+            auto name = inbound?s["source_name"].toString(peer):peer;
             for (const auto &device : deviceData)
                 if (device.toObject().value("id").toString() == peer)
                     name = device.toObject().value("name").toString()+" · "+peer;
             addRow(sessions,s.value("id").toString(),{inbound?"收到":"发出",name,states.value(s.value("state").toString())},prior);
+            sessions.item(sessions.rowCount()-1,1)->setToolTip(name+"\n"+QDateTime::fromString(s["created_at"].toString(),Qt::ISODate).toLocalTime().toString("yyyy-MM-dd HH:mm"));
         }
     }
 
-    void action(const QByteArray &method,const QString &path,const QByteArray &key,const QJsonObject &body,const QString &done)
-    {
-        if (working)
-            return;
-        working = true;
-        request(method,path,key,body,[this,done](int code,const QJsonDocument &data) {
-            working = false;
-            message(code,data,done);
-            tick();
-        });
+    void connectByCode(){
+        const auto code=destination->text().remove(QRegularExpression("[\\s-]"));
+        if(!QRegularExpression("^[1-9][0-9]{8}$").match(code).hasMatch()){
+            status.setText("请输入对方的 9 位设备码");destination->setFocus();return;
+        }
+        requestConnection({},code);
     }
 
-    void requestConnection(QString target={})
+    void requestConnection(QString target={},QString code={})
     {
-        if(target.isEmpty())target=selected(devices);
-        if(accepting){status.setText("正在处理可信设备请求");return;}
-        if (target.isEmpty() || target == deviceId) {
-            status.setText("请选择另一台设备");
-            return;
+        if(access.isEmpty()){home();email->setFocus();return;}
+        if(code.isEmpty() && target.isEmpty())target=selected(devices);
+        if(accepting || !incomingId.isEmpty()){status.setText("请先处理收到的连接请求");return;}
+        if((target.isEmpty() && code.isEmpty()) || target==deviceId || (!code.isEmpty() && code==localCode)){
+            status.setText("请选择另一台设备");return;
         }
-        if (!desktop.session().isEmpty() || !waiting.isEmpty()) {
-            status.setText("请先结束当前会话");
-            return;
+        if(!desktop.session().isEmpty() || !waiting.isEmpty()){
+            status.setText("请先结束当前会话");return;
         }
-        if (requesting) return;
+        if(requesting)return;
+        if(code.isEmpty()){
+            for(const auto &d:deviceData)if(d.toObject()["id"].toString()==target)code=d.toObject()["code"].toString();
+        }
         requesting=true;
-        request("POST","/connections",deviceKey,{{"target",target}},[this](int code,const QJsonDocument &data){
+        updateActions();
+        status.setText("正在发起连接…");
+        const QJsonObject body=code.isEmpty()?QJsonObject{{"target",target}}:QJsonObject{{"code",code}};
+        request("POST","/connections",deviceKey,body,[this](int rc,const QJsonDocument &data){
             requesting=false;
-            if (code==201) waiting=data.object().value("id").toString();
-            message(code,data,"等待目标设备同意桌面、键鼠与音频共享…");
+            if(rc==201){waiting=data.object()["id"].toString();destination->clear();}
+            message(rc,data,"已发送请求，正在等待对方响应…");
+            updateActions();
+            tick();
         });
     }
 
@@ -664,7 +1035,7 @@ private:
         return profile+"/trusted/"+deviceId+"/"+peer;
     }
     void showGrants(){
-        if(deviceId.isEmpty())return;
+        if(deviceId.isEmpty()){status.setText("请先恢复接收并等待设备上线");return;}
         request("GET","/devices/self/grants",deviceKey,{},[this](int code,const QJsonDocument &doc){
             if(code!=200){message(code,doc);return;}
             QStringList lines;
@@ -683,7 +1054,7 @@ private:
     }
     void revoke(const QString &peer){
         settings.remove(trustKey(peer));
-        request("DELETE","/devices/"+deviceId+"/grants/"+peer,access,{},[this](int code,const QJsonDocument &doc){
+        request("DELETE","/devices/self/trust/"+peer,deviceKey,{},[this](int code,const QJsonDocument &doc){
             message(code,doc,"已撤销授权");
             tick();
         });
@@ -698,7 +1069,7 @@ private:
         }
         if(!QRegularExpression("^[a-f0-9-]{36}$").match(peer).hasMatch()||peer==deviceId){status.setText("请选择其他设备");return;}
         if(QMessageBox::question(this,"信任此控制端",
-            "允许设备 "+peer+" 在本机登录 RemoteX 期间直接查看桌面、收听声音、操作键鼠并交换文件？后续连接不再询问，可随时停止共享或撤销授权。",
+            "允许设备 "+peer+" 在本机开启接收时直接查看桌面、收听声音、操作键鼠并交换文件？退出账号后仍可接收。可随时暂停或撤销。",
             QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
         rememberTrust(peer);
     }
@@ -714,23 +1085,29 @@ private:
             tick();
         });
     }
-    void grant(bool allow)
-    {
-        if (deviceId.isEmpty())
-            return;
-        bool ok = false;
-        const auto code = QInputDialog::getText(this,allow?"添加设备授权":"撤销设备授权","来源设备 ID",
-                                                 QLineEdit::Normal,{},&ok).trimmed();
-        if (!ok || !QRegularExpression("^[a-f0-9-]{36}$").match(code).hasMatch())
-            return;
-        if(!allow){revoke(code);return;}
-        action(allow?"PUT":"DELETE","/devices/"+deviceId+"/grants/"+code,access,{},
-               allow?"已添加设备授权":"已撤销设备授权");
+    void respond(const QString &state,bool trust=false){
+        if(incomingId.isEmpty() || accepting || paused || signing || !desktop.session().isEmpty())return;
+        const QString id=incomingId,peer=incomingPeer;
+        incomingId.clear();
+        incoming->hide();
+        accepting=true;
+        updateActions();
+        request("PATCH","/connections/"+id,deviceKey,{{"state",state}},[this,id,peer,state,trust](int rc,const QJsonDocument &doc){
+            accepting=false;
+            if(rc==204 && state=="approved" && !paused){
+                desktop.start(origin.toString(),id,deviceKey,false);
+                if(trust)rememberTrust(peer);
+            }else if(rc==204 && state=="approved"){
+                request("PATCH","/connections/"+id,deviceKey,{{"state","ended"}},[](int,const QJsonDocument &){});
+            }else message(rc,doc,"已拒绝连接请求");
+            updateActions();
+            tick();
+        });
     }
 
     void decide(const QString &state)
     {
-        const auto id = state=="ended" && !desktop.session().isEmpty() ? desktop.session() : selected(sessions);
+        const auto id = state=="ended" ? (waiting.isEmpty()?desktop.session():waiting) : selected(sessions);
         if (id.isEmpty()) {
             status.setText("请选择一条连接请求");
             return;
@@ -751,7 +1128,7 @@ private:
                     "允许设备 "+sender+" 查看屏幕、收听声音、控制键鼠并交换文件？授权最长 15 分钟。",
                     QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes) return;
         }
-        if (state=="ended" && id==desktop.session()) desktop.stop();
+        if(state=="ended"){waiting.clear();desktop.stop();updateActions();}
         request("PATCH","/connections/"+id,deviceKey,{{"state",state}},
                 [this,id,state](int code,const QJsonDocument &data){
             if (state=="ended" && (code==204 || code==409)) status.setText("已结束远程连接");

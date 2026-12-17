@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(RemoteX VERSION 0.3.1 LANGUAGES C CXX)
+project(RemoteX VERSION 0.4.0 LANGUAGES C CXX)
 if(NOT WIN32)
   message(FATAL_ERROR "This client uses Windows DPAPI")
 endif()

@@ -1,6 +1,6 @@
 # API
 
-除健康检查、注册、登录和刷新外，接口使用 HTTP Authorization 的 Bearer 凭证。账号 Access Token 调用用户与后台 API。设备凭证调用自己的心跳、审批、信令及文件 API。客户端和服务端采用 UTC 时间。
+除健康检查、账号或接收设备注册、登录和刷新外，接口使用 HTTP Authorization 的 Bearer 凭证。账号 Access Token 调用用户与后台 API。设备凭证调用自己的心跳、审批、信令及文件 API。客户端和服务端采用 UTC 时间。
 
 | 方法与路径 | 输入与结果 |
 |---|---|
@@ -10,14 +10,17 @@
 | POST /api/auth/refresh | refresh_token。轮换 Access 和 Refresh |
 | POST /api/auth/logout | 撤销账号会话 |
 | POST /api/auth/password | current、new。修改密码并撤销账号的登录会话 |
-| POST /api/devices | name、os、version，返回新设备 ID 与一次性返回的设备凭证 |
+| POST /api/receivers | 免登录提交 name、os、version，返回本机 id 和 credential。每个 IP 每小时最多 20 次 |
+| POST /api/devices | 登录后提交 name、os、version，附带可选 receiver 设备凭证将免登录设备绑定到本账号并保留设备码。返回 id 和 credential |
 | GET /api/devices?source=ID | 列出自有设备和授权给指定自有来源设备的对方设备 |
 | PUT 或 DELETE /api/devices/{target}/grants/{source} | 目标设备所有者允许或撤销某一台来源设备 |
 | DELETE /api/devices/{id} | 注销设备并撤销其授权和凭证 |
-| POST /api/devices/self/heartbeat | 设备保活，Redis TTL 45 秒 |
+| POST /api/devices/self/heartbeat | 提交 version 和 paused。返回本机 id 和 9 位 code。接收开启时 Redis TTL 45 秒 |
+| POST /api/devices/self/pause | 立即撤下接收在线标识，终止本机收到的待处理和已授权连接 |
+| DELETE /api/devices/self/trust/{source} | 目标设备撤销入站授权并结束相应连接 |
 | GET /api/devices/self/events | 当前设备最近的连接请求与审批 |
 | WSS /api/devices/self/watch | 当前设备的审批列表快照，变化时发 JSON 数组。连接最多 2 分钟，客户端可重连 |
-| POST /api/connections | target 为目标设备 ID，生成 pending 请求 |
+| POST /api/connections | Bearer 设备凭证及 X-RemoteX-Access 登录令牌须属于同一用户。提交已授权设备的 target 或 9 位 code 二者之一，生成有效期 90 秒的 pending 请求。注销控制账号会话会结束关联的请求和连接 |
 | PATCH /api/connections/{id} | state 为 approved、denied 或 ended。目标设备可以审批；双方可结束 |
 | POST /api/connections/{id}/signals | type 为 offer、answer 或 candidate，value 为信令字符串 |
 | GET /api/connections/{id}/signals?after=N | 读取对端信令，after 是消息 ID 游标 |

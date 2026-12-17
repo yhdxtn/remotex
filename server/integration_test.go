@@ -74,6 +74,7 @@ func TestControlPlane(t *testing.T) {
 	server := httptest.NewServer((&app{db: db, cache: cache, signup: true}).routes())
 	defer server.Close()
 	ip := "2001:db8::" + schema[len(schema)-4:]
+	controllerAccess := ""
 	call := func(method, path, key string, body any, status int) []byte {
 		t.Helper()
 		data, err := json.Marshal(body)
@@ -85,6 +86,9 @@ func TestControlPlane(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Authorization", "Bearer "+key)
+		if path == "/connections" && controllerAccess != "" {
+			req.Header.Set("X-RemoteX-Access", controllerAccess)
+		}
 		req.Header.Set("X-RemoteX-Client-IP", ip)
 		res, err := server.Client().Do(req)
 		if err != nil {
@@ -143,6 +147,10 @@ func TestControlPlane(t *testing.T) {
 	grantPath := "/devices/" + target + "/grants/" + source
 	call("PUT", grantPath, viewerAccess, nil, 404)
 	request := map[string]string{"target": target}
+	call("POST", "/connections", sourceKey, request, 401)
+	controllerAccess = hostAccess
+	call("POST", "/connections", sourceKey, request, 401)
+	controllerAccess = viewerAccess
 	call("POST", "/connections", sourceKey, request, 403)
 	call("PUT", grantPath, hostAccess, nil, 204)
 	list := call("GET", "/devices?source="+source, viewerAccess, nil, 200)
@@ -249,6 +257,7 @@ func TestControlPlane(t *testing.T) {
 	call("PUT", "/devices/self/trust/"+source, adminAccess, nil, 401)
 	trust := body(call("PUT", "/devices/self/trust/"+source, targetKey, nil, 200))["trust_id"].(string)
 	currentViewer := login(viewerEmail)["access_token"].(string)
+	controllerAccess = currentViewer
 	ticket := body(call("POST", "/devices/"+target+"/launch", currentViewer, nil, 201))
 	call("POST", "/devices/self/launch", intruderKey, ticket, 403)
 	ticket = body(call("POST", "/devices/"+target+"/launch", currentViewer, nil, 201))
@@ -265,6 +274,57 @@ func TestControlPlane(t *testing.T) {
 	call("PATCH", "/admin/devices/"+target, adminAccess, map[string]string{"name": "New host"}, 204)
 	call("PATCH", "/admin/devices/"+target, adminAccess, map[string]bool{"enabled": false}, 204)
 	call("POST", "/devices/self/heartbeat", targetKey, nil, 401)
+	guest := body(call("POST", "/receivers", "", map[string]string{"name": "No login", "os": "Windows"}, 201))
+	guestKey := guest["credential"].(string)
+	guestID := guest["id"].(string)
+	defer cache.Del(context.Background(), "rx:online:"+guestID)
+	heartbeat := body(call("POST", "/devices/self/heartbeat", guestKey, nil, 200))
+	code := heartbeat["code"].(string)
+	if !deviceCode.MatchString(code) {
+		t.Fatal("invalid code")
+	}
+	byCode := map[string]string{"code": code}
+	call("POST", "/connections", guestKey, request, 401)
+	call("GET", "/devices", guestKey, nil, 401)
+	if bytes.Contains(call("GET", "/devices?source="+source, currentViewer, nil, 200), []byte(guestID)) {
+		t.Fatal("guest leaked")
+	}
+	invite := func() string {
+		return "/connections/" + body(call("POST", "/connections", sourceKey, byCode, 201))["id"].(string)
+	}
+	one := invite()
+	call("GET", one+"/link", sourceKey, nil, 403)
+	call("PATCH", one, sourceKey, map[string]string{"state": "approved"}, 409)
+	call("PATCH", one, guestKey, map[string]string{"state": "denied"}, 204)
+	one = invite()
+	call("PATCH", one, guestKey, map[string]string{"state": "approved"}, 204)
+	call("GET", one+"/link", guestKey, nil, 200)
+	call("PATCH", one, guestKey, map[string]string{"state": "ended"}, 204)
+	call("POST", "/connections", sourceKey, map[string]string{"target": guestID}, 403)
+	call("PUT", "/devices/self/trust/"+source, guestKey, nil, 200)
+	if !bytes.Contains(call("GET", "/devices?source="+source, currentViewer, nil, 200), []byte(guestID)) {
+		t.Fatal("trusted guest missing")
+	}
+	one = invite()
+	call("PATCH", one, guestKey, map[string]string{"state": "approved"}, 204)
+	call("DELETE", "/devices/self/trust/"+source, guestKey, nil, 204)
+	call("GET", one+"/link", guestKey, nil, 403)
+	one = invite()
+	call("POST", "/auth/logout", currentViewer, nil, 204)
+	call("PATCH", one, guestKey, map[string]string{"state": "approved"}, 409)
+	call("POST", "/connections", sourceKey, byCode, 401)
+	currentViewer = login(viewerEmail)["access_token"].(string)
+	claim := map[string]string{"name": "Host", "receiver": guestKey}
+	for i := 0; i < 2; i++ {
+		if body(call("POST", "/devices", hostAccess, claim, 201))["id"] != guestID {
+			t.Fatal("identity changed")
+		}
+	}
+	call("POST", "/devices", adminAccess, claim, 409)
+	call("POST", "/devices/self/pause", guestKey, nil, 204)
+	if cache.Exists(ctx, "rx:online:"+guestID).Val() != 0 {
+		t.Fatal("pause ineffective")
+	}
 	call("PATCH", "/admin/devices/"+target, adminAccess, map[string]bool{"enabled": true}, 204)
 	call("POST", "/devices/self/heartbeat", targetKey, nil, 200)
 	name := "860123456"

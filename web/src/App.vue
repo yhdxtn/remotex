@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Grid, User, Monitor, Switch, Tickets, Setting, Plus, Refresh, Search, CopyDocument, SwitchButton, ArrowRight, Connection } from '@element-plus/icons-vue'
 
 interface User { id:string; email:string; enabled:boolean; admin:boolean; devices:number; created_at:string; sessions:number; last_login:string|null }
-interface Device { id:string; owner_id:string; name:string; os:string; version:string; owner_name:string; registered:boolean; active:boolean; owner_enabled:boolean; enabled:boolean; online:boolean; last_seen:string|null }
+interface Device { id:string; code:string; owner_id:string; name:string; os:string; version:string; owner_name:string; registered:boolean; active:boolean; owner_enabled:boolean; enabled:boolean; online:boolean; last_seen:string|null }
 interface Connection { id:string; source_id:string; target_id:string; state:string; created_at:string; ended_at:string|null }
 interface Entry { id:number; event:string; user_id:string|null; subject:string; created_at:string }
 interface Grant {target_id:string;source_id:string;trusted:boolean;created_at:string}
@@ -39,7 +39,8 @@ const states:Record<string,string> = { pending:'待同意', approved:'已授权'
 const select = (value:(typeof sections)[number]) => { tab.value=value; filter.value='' }
 const matches = (...values:unknown[]) => values.some(v => String(v??'').toLowerCase().includes(filter.value.trim().toLowerCase()))
 const users = computed(() => (snapshot.value?.users??[]).filter(x => matches(x.email, x.id)))
-const devices = computed(() => (snapshot.value?.devices??[]).filter(x => matches(x.name, x.id, x.os, x.owner_id,x.owner_name,x.version)))
+const formatCode = (code:string) => code?.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3')
+const devices = computed(() => (snapshot.value?.devices??[]).filter(x => matches(x.name, x.id, x.code, formatCode(x.code), x.os, x.owner_id,x.owner_name,x.version)))
 const connections = computed(() => (snapshot.value?.connections??[]).filter(x => matches(x.id, x.source_id, x.target_id, states[x.state])))
 const logs = computed(() => (snapshot.value?.audit??[]).filter(x => matches(x.event, x.subject, x.user_id)))
 const cards = computed(() => [
@@ -181,8 +182,8 @@ async function action(label:string,path:string,method='DELETE',body?:unknown){
   try{await ElMessageBox.confirm(label,'确认操作',{type:'warning',confirmButtonText:'确认',cancelButtonText:'取消'})}catch{return}
   await run(async()=>{await jsonRequest(path,method,body);ElMessage.success('操作成功');await load()})
 }
-async function copy(value:string){
-  try{await navigator.clipboard.writeText(value);ElMessage.success('已复制设备 ID')}catch{ElMessage.error('请手动选择并复制设备 ID')}
+async function copy(value:string,label='设备 ID'){
+  try{await navigator.clipboard.writeText(value);ElMessage.success('已复制'+label)}catch{ElMessage.error('请手动选择并复制'+label)}
 }
 function rows<T>(list:T[]){return list.slice((page.value-1)*10,page.value*10)}
 const count=computed(()=>[0,users.value.length,devices.value.length,grants.value.length,connections.value.length,logs.value.length,personal.value.length][sections.indexOf(tab.value)])
@@ -228,7 +229,7 @@ onUnmounted(clear)
           <div class="table-head">
             <h2>{{tab==='概览'?'最近连接':tab==='账号管理'?'登录会话':tab+' · '+count}}</h2>
             <div class="tools">
-              <el-input v-if="!['概览','账号管理'].includes(tab)" v-model="filter" :prefix-icon="Search" clearable placeholder="搜索名称、账号或 ID" aria-label="筛选当前列表" />
+              <el-input v-if="!['概览','账号管理'].includes(tab)" v-model="filter" :prefix-icon="Search" clearable :placeholder="tab==='设备管理'?'名称、设备码、账号或 ID':'搜索名称、账号或 ID'" aria-label="筛选当前列表" />
               <el-button v-if="tab==='用户管理'" type="primary" :icon="Plus" @click="show('新增用户')">新增用户</el-button>
               <el-button v-if="tab==='概览'" link type="primary" @click="select('连接管理')">查看全部<el-icon><ArrowRight/></el-icon></el-button>
             </div>
@@ -256,10 +257,12 @@ onUnmounted(clear)
             <el-table-column label="操作" width="105"><template #default="{row}"><el-tag v-if="row.current_session">当前会话</el-tag><el-button v-else link type="danger" @click="action('注销此登录会话？','/auth/sessions/'+row.id)">注销</el-button></template></el-table-column>
           </el-table>
           <template v-else-if="tab==='设备管理'">
-            <p class="help">在被控端选择「信任设备」，授权后可直接在本机 RemoteX 客户端打开远程桌面。</p>
+            <p class="help">首次连接时，在已登录的客户端输入对方设备码。对方选择「允许并信任」后，可从这里直接连接。</p>
             <el-table :data="rows(devices)" empty-text="没有匹配设备">
               <el-table-column label="设备名称 / 设备 ID" min-width="316"><template #default="{row}">
-                <b>{{row.name}}</b><div class="uuid">{{row.id}} <el-button link type="primary" :icon="CopyDocument" aria-label="复制设备 ID" @click="copy(row.id)"/></div>
+                <b>{{row.name}}</b>
+                <el-button v-if="row.code" link type="primary" aria-label="复制设备码" @click="copy(row.code,'设备码')">{{formatCode(row.code)}} <el-icon><CopyDocument/></el-icon></el-button>
+                <div class="uuid">{{row.id}} <el-button link type="primary" :icon="CopyDocument" aria-label="复制设备 ID" @click="copy(row.id)"/></div>
               </template></el-table-column>
               <el-table-column label="所属账号" prop="owner_name" min-width="138" show-overflow-tooltip/>
               <el-table-column label="系统 / 版本" min-width="118"><template #default="{row}">{{row.os}}<small>v{{row.version}}</small></template></el-table-column>

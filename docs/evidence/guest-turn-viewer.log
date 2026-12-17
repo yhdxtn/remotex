@@ -1,0 +1,17 @@
+22:37:41 click viewer
+22:37:41 已发送请求，正在等待对方响应…
+22:37:42 正在协商安全连接…
+22:38:06 TURN · 正在启动桌面串流
+22:38:08 test pattern matched
+22:38:09 1280x720 frames=11 audio=9600 peak=2803 SDL_consumed=8640
+22:38:10 1280x720 frames=26 audio=54720 peak=2852 SDL_consumed=52320
+22:38:11 1280x720 frames=41 audio=99360 peak=2936 SDL_consumed=97440
+22:38:12 1280x720 frames=54 audio=164640 peak=2956 SDL_consumed=151680
+22:38:13 1280x720 frames=66 audio=220320 peak=2956 SDL_consumed=195840
+22:38:14 1280x720 frames=78 audio=276480 peak=3009 SDL_consumed=240960
+22:38:15 1280x720 frames=95 audio=330720 peak=3009 SDL_consumed=295680
+22:38:16 1280x720 frames=111 audio=375840 peak=3068 SDL_consumed=340320
+22:38:17 1280x720 frames=126 audio=420480 peak=3068 SDL_consumed=384960
+22:38:18 ending
+22:38:20 已结束远程连接
+22:38:20 closed

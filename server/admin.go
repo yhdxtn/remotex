@@ -7,7 +7,7 @@ import (
 
 func (a *app) adminSnapshot(w http.ResponseWriter, r *http.Request, p userPrincipal) {
 	ctx := r.Context()
-	devices, err := a.listDevices(ctx, "SELECT d.id::text,d.owner_id::text,d.name,d.os,d.version,d.enabled AND u.enabled,d.last_seen,d.enabled,u.enabled,EXISTS(SELECT 1 FROM device_credentials WHERE device_id=d.id),u.email FROM devices d JOIN users u ON u.id=d.owner_id ORDER BY d.created_at DESC LIMIT 500")
+	devices, err := a.listDevices(ctx, deviceSelect+"coalesce(u.email,'免登录接收')"+deviceFrom+"ORDER BY d.created_at DESC LIMIT 500")
 	if err != nil {
 		internal(w, err)
 		return

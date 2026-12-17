@@ -33,7 +33,7 @@ services:
       retries: 20
   api:
     <<: *common
-    image: remotex-api:0.3.0
+    image: remotex-api:0.4.0
     build:
       context: .
       dockerfile: Dockerfile.binary

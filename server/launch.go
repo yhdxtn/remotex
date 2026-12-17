@@ -68,7 +68,7 @@ func (a *app) issueLaunch(w http.ResponseWriter, r *http.Request, p userPrincipa
 	}
 	ctx := r.Context()
 	var ok bool
-	err := a.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM device_authorizations g JOIN devices s ON s.id=g.source_id JOIN devices d ON d.id=g.target_id JOIN users u ON u.id=d.owner_id WHERE g.target_id=$1 AND s.owner_id=$2 AND s.enabled AND d.enabled AND u.enabled)", target, p.ID).Scan(&ok)
+	err := a.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM device_authorizations g JOIN devices s ON s.id=g.source_id JOIN devices d ON d.id=g.target_id LEFT JOIN users u ON u.id=d.owner_id WHERE g.target_id=$1 AND s.owner_id=$2 AND s.enabled AND d.enabled AND coalesce(u.enabled,true))", target, p.ID).Scan(&ok)
 	if err != nil {
 		internal(w, err)
 		return
@@ -86,6 +86,10 @@ func (a *app) issueLaunch(w http.ResponseWriter, r *http.Request, p userPrincipa
 }
 
 func (a *app) consumeLaunch(w http.ResponseWriter, r *http.Request, p devicePrincipal) {
+	if p.Owner == "" {
+		fail(w, 403, "controller_login_required")
+		return
+	}
 	var in struct{ Ticket string }
 	if !read(w, r, &in) {
 		return

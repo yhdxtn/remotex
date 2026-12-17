@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -17,6 +21,33 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// A new Sunshine identity is valid only for this session. Allow the same
+// two-minute clock skew as Moonlight's ephemeral client certificate.
+func writeHostIdentity(dir string) error {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	cert := &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "RemoteX GameStream"},
+		NotBefore:   now.Add(-2 * time.Minute),
+		NotAfter:    now.Add(time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2)},
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if err != nil {
+		return err
+	}
+	private := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(filepath.Join(dir, "server.key"), private, 0600); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "server.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
+}
 
 func startHost(ctx context.Context, pin string) (func(), error) {
 	for _, port := range tcpPorts {
@@ -40,6 +71,9 @@ func startHost(ctx context.Context, pin string) (func(), error) {
 			_ = os.RemoveAll(dir)
 		}
 	}()
+	if err = writeHostIdentity(dir); err != nil {
+		return nil, err
+	}
 	salt := rand.Text()
 	state, _ := json.Marshal(map[string]string{"username": "RemoteX", "salt": salt, "password": fmt.Sprintf("%X", sha256.Sum256([]byte(rand.Text()+salt)))})
 	if err = os.WriteFile(filepath.Join(dir, "state.json"), state, 0600); err != nil {
