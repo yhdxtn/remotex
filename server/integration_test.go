@@ -269,6 +269,10 @@ func TestControlPlane(t *testing.T) {
 	}
 	call("PATCH", "/connections/"+session, targetKey, map[string]string{"state": "approved", "trust_id": source}, 403)
 	call("PATCH", "/connections/"+session, targetKey, map[string]string{"state": "approved", "trust_id": trust}, 204)
+	if body(call("GET", "/connections/"+session+"/link", targetKey, nil, 200))["trusted_host"] != true ||
+		body(call("GET", "/connections/"+session+"/link", sourceKey, nil, 200))["trusted_host"] != false {
+		t.Fatal("secure desktop authority must belong to the trusted host only")
+	}
 	call("DELETE", grantPath, adminAccess, nil, 204)
 	call("GET", "/connections/"+session+"/link", targetKey, nil, 403)
 	call("PATCH", "/admin/devices/"+target, adminAccess, map[string]string{"name": "New host"}, 204)
@@ -307,6 +311,9 @@ func TestControlPlane(t *testing.T) {
 	}
 	one = invite()
 	call("PATCH", one, guestKey, map[string]string{"state": "approved"}, 204)
+	if body(call("GET", one+"/link", guestKey, nil, 200))["trusted_host"] != false {
+		t.Fatal("manual approval must not enable secure desktop")
+	}
 	call("DELETE", "/devices/self/trust/"+source, guestKey, nil, 204)
 	call("GET", one+"/link", guestKey, nil, 403)
 	one = invite()

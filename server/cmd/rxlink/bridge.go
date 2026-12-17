@@ -188,17 +188,22 @@ const (
 	hostReadyAck    byte = 1
 	desktopLocked   byte = 2
 	desktopUnlocked byte = 3
+	desktopSecure   byte = 4
 )
 
 // The readiness byte is unchanged for older peers. Following bytes carry
 // state changes over the same authenticated stream, independently of video.
-func sendDesktopState(ctx context.Context, stream *quic.SendStream) {
+func sendDesktopState(ctx context.Context, stream *quic.SendStream, secureHost bool) {
 	defer stream.Close()
 	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
 	var previous byte
 	for {
-		if state := desktopState(); state != 0 && state != previous {
+		state := desktopState()
+		if secureHost && state == desktopLocked {
+			state = desktopSecure
+		}
+		if state != 0 && state != previous {
 			_ = stream.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if _, err := stream.Write([]byte{state}); err != nil {
 				return
@@ -226,11 +231,13 @@ func receiveDesktopState(ctx context.Context, stream *quic.ReceiveStream, progre
 			progress("locked")
 		case desktopUnlocked:
 			progress("unlocked")
+		case desktopSecure:
+			progress("secure_desktop")
 		}
 	}
 }
 
-func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, progress func(string)) error {
+func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, progress func(string), secureHost bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var group sync.WaitGroup
@@ -293,7 +300,7 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, 
 		if _, err = stream.Write([]byte{hostReadyAck}); err != nil {
 			return err
 		}
-		stateStream = func() { sendDesktopState(ctx, stream) }
+		stateStream = func() { sendDesktopState(ctx, stream, secureHost) }
 	}
 	if err := ready(); err != nil {
 		return err

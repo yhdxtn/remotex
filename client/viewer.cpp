@@ -193,6 +193,31 @@ void Viewer::setRemoteLocked(bool locked) {
     update();
 }
 
+void Viewer::setSecureDesktop(bool enabled) {
+    if (secureDesktop==enabled) return;
+    releaseInput();
+    secureDesktop=enabled;
+    {
+        QMutexLocker lock(&mutex);
+        pending=QImage();
+    }
+    shown=QImage();
+    lastFrame.invalidate();
+    recovering=true;
+    lastRecovery.invalidate();
+    updateStreamTitle();
+    update();
+}
+
+void Viewer::updateStreamTitle() {
+    if (secureDesktop && shown.isNull()) setWindowTitle("RemoteX · 正在加载 Windows 登录界面");
+    else if (secureDesktop) setWindowTitle(QString("RemoteX · Windows 登录界面 · %1 × %2 · F11 全屏")
+        .arg(shown.width()).arg(shown.height()));
+    else if (!shown.isNull()) setWindowTitle(QString("RemoteX · %1 × %2 · %3")
+        .arg(shown.width()).arg(shown.height()).arg(audioAvailable?"F11 全屏":"音频输出不可用"));
+    else setWindowTitle("RemoteX · 等待画面");
+}
+
 void Viewer::refreshFrame() {
     QImage next;
     {
@@ -200,15 +225,15 @@ void Viewer::refreshFrame() {
         next=std::move(pending);
     }
     if (!remoteLocked && !next.isNull()) {
-        const bool first=shown.isNull();
         const bool changed=shown.size()!=next.size();
         shown=std::move(next);
         lastFrame.restart();
         recovering=stalled=false;
-        if (changed)
-            setWindowTitle(QString("RemoteX · %1 × %2 · %3")
-                .arg(shown.width()).arg(shown.height()).arg(audioAvailable?"F11 全屏":"音频输出不可用"));
-        if (first && firstFrame) firstFrame(shown.size());
+        if (changed) updateStreamTitle();
+        if (!seenFrame) {
+            seenFrame=true;
+            if (firstFrame) firstFrame(shown.size());
+        }
         update();
         return;
     }
@@ -230,7 +255,7 @@ bool Viewer::inputReady() const {
 
 QString Viewer::notice() const {
     if (remoteLocked) return "对方电脑已锁屏\n在被控电脑上解锁 Windows 后，画面会自动恢复。";
-    if (recovering) return "对方电脑已解锁，正在恢复画面…";
+    if (recovering) return secureDesktop?"正在加载 Windows 登录界面…":"正在恢复桌面画面…";
     if (stalled) return "画面暂时中断，正在尝试恢复…\n如果持续无法恢复，可关闭窗口后重新连接。";
     return shown.isNull()?QString("正在建立加密桌面连接，等待画面…"):QString();
 }

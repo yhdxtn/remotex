@@ -1,5 +1,10 @@
 [
   {
+    "path": "github.com/Microsoft/go-winio",
+    "version": "v0.6.2",
+    "sum": "h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY="
+  },
+  {
     "path": "github.com/bsm/ginkgo/v2",
     "version": "v2.12.0",
     "sum": "h1:Ny8MWAHyOepLGlLKYmXG4IEkioBysk6GpaRTLC8zwWs="

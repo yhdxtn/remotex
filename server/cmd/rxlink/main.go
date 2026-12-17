@@ -28,6 +28,7 @@ type config struct {
 }
 type linkInfo struct {
 	Viewer                         bool
+	TrustedHost                    bool `json:"trusted_host"`
 	Expires                        time.Time
 	Stun, Turn, Username, Password string
 }
@@ -105,9 +106,10 @@ func (a api) exchange(ctx context.Context, local offer, viewer bool) (offer, err
 
 var extraOptions []ice.AgentOption
 var onNominated func(string, string)
+var sessionID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
-func run(ctx context.Context, c config) error {
-	output := json.NewEncoder(os.Stdout)
+func run(ctx context.Context, c config, sink io.Writer, secureHost bool) error {
+	output := json.NewEncoder(sink)
 	started := time.Now()
 	progress := func(stage string) {
 		if c.Viewer && c.Progress {
@@ -115,7 +117,7 @@ func run(ctx context.Context, c config) error {
 		}
 	}
 	origin, err := url.Parse(c.Origin)
-	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.RawQuery != "" || origin.Path != "" || origin.Fragment != "" || !regexp.MustCompile("^[0-9a-f-]{36}$").MatchString(c.Session) {
+	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.RawQuery != "" || origin.Path != "" || origin.Fragment != "" || !sessionID.MatchString(c.Session) {
 		return errors.New("invalid platform or session")
 	}
 	client := &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -124,11 +126,16 @@ func run(ctx context.Context, c config) error {
 	if err = a.request(ctx, "link", nil, &info); err != nil {
 		return err
 	}
-	if info.Viewer != c.Viewer {
+	if info.Viewer != c.Viewer || (secureHost && (info.Viewer || !info.TrustedHost)) {
 		return errors.New("wrong session direction")
 	}
 	ctx, cancel := context.WithDeadline(ctx, info.Expires)
 	defer cancel()
+	if info.TrustedHost && !secureHost {
+		if handled, err := relaySecureHost(ctx, c, sink); handled || err != nil {
+			return err
+		}
+	}
 	go func() {
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()
@@ -137,7 +144,8 @@ func run(ctx context.Context, c config) error {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if a.request(ctx, "link", nil, nil) != nil {
+				var current linkInfo
+				if a.request(ctx, "link", nil, &current) != nil || (secureHost && !current.TrustedHost) {
 					cancel()
 					return
 				}
@@ -149,7 +157,7 @@ func run(ctx context.Context, c config) error {
 	var hostReady func(context.Context, string) error
 	if !c.Viewer {
 		var cleanup func()
-		hostReady, cleanup, err = prepareHost(ctx)
+		hostReady, cleanup, err = prepareHost(ctx, secureHost)
 		if err != nil {
 			return err
 		}
@@ -223,22 +231,31 @@ func run(ctx context.Context, c config) error {
 			go a.report(ctx, channel.Conn, ep)
 		}
 		return output.Encode(map[string]any{"pin": pin, "path": path, "viewer": c.Viewer})
-	}, progress)
+	}, progress, secureHost)
 }
 
 func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	input := bufio.NewReader(os.Stdin)
-	var c config
-	line, err := input.ReadBytes('\n')
-	if err != nil || json.Unmarshal(line, &c) != nil {
-		fmt.Fprintln(os.Stderr, "invalid startup data")
-		os.Exit(1)
-	}
-	go func() { _, _ = input.ReadByte(); cancel() }()
-	if err = run(ctx, c); err != nil && ctx.Err() == nil {
+	if err := runMain(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	cancel()
+}
+
+func runMain() error {
+	if len(os.Args) > 1 {
+		return serviceMode(os.Args[1:])
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input := bufio.NewReader(os.Stdin)
+	var c config
+	line, err := input.ReadSlice('\n')
+	if err != nil || json.Unmarshal(line, &c) != nil {
+		return errors.New("invalid startup data")
+	}
+	go func() { _, _ = input.ReadByte(); cancel() }()
+	if err = run(ctx, c, os.Stdout, false); ctx.Err() == nil {
+		return err
+	}
+	return nil
 }

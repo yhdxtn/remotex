@@ -1,4 +1,4 @@
-RemoteX 0.4.1 便携版  |  Windows 10 / 11 x64
+RemoteX 0.4.2 便携版  |  Windows 10 / 11 x64
 
 1. 完整解压 ZIP 到有写入权限的本地目录。双击最外层的 RemoteX.exe。保留 App 目录，不要从压缩包内运行。
 2. 两台电脑使用同一份原始 ZIP。接收连接的电脑打开 RemoteX，看到「可以接收连接」后，把中间的 9 位设备码交给对方即可。只有发起控制时需要登录。默认平台为 https://remotex.astrogate.online。
@@ -8,5 +8,14 @@ RemoteX 0.4.1 便携版  |  Windows 10 / 11 x64
 6. 关闭窗口即退出程序。彻底停用前先暂停接收、撤销授权、退出账号，解除可选网页关联，再删除便携目录。丢失设备时请在管理后台注销该设备。
 
 便携包不安装服务、驱动或开机启动项。主机需要已登录的交互式 Windows 桌面和可用的显卡、音频设备。退出后不提供后台远控。与安装版同时运行时，不能在同一电脑同时建立两条占用相同串流端口的连接。
-Windows 锁屏时，远程窗口会提示在被控电脑上解锁；如果连接仍有效，解锁后会自动恢复画面。
+### Windows 锁屏连接
+
+请先将被控端和控制端更新到 0.4.2，并部署包含数据库迁移 `006_secure_desktop.sql` 的服务端。被控端管理员可从源码仓库取得 `client/install-secure-desktop.ps1`，用管理员 PowerShell 执行：
+
+```powershell
+.\install-secure-desktop.ps1 -ClientRoot 'C:\Apps\RemoteX-Portable' -Owner 'COMPUTER\Windows用户名'
+```
+
+脚本从可信发布包复制串流组件到受保护的 Program Files 目录，并启动 `RemoteXSecureDesktop` 服务。指定的 Windows 用户须已在物理控制台登录并启动 RemoteX。锁屏后，持有该设备有效信任授权的控制端可打开 Windows 登录界面，仍由 Windows 验证用户输入的密码。首次开机尚未登录、切换到其他 Windows 用户、以及由目标临时批准的会话均不开放安全桌面。普通便携模式在被控端本地解锁后恢复画面。停用服务可由管理员执行 `Stop-Service RemoteXSecureDesktop` 和 `Set-Service RemoteXSecureDesktop -StartupType Disabled`。
+
 本包未签名。随包提供微软 VC143 的应用本地运行库，其分发适用微软许可条款。其他组件与许可证见 App/licensing.md 和 App/Licenses。

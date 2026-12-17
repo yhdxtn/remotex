@@ -17,6 +17,7 @@ public:
     void stop();
     void present(QImage frame);
     void setRemoteLocked(bool locked);
+    void setSecureDesktop(bool enabled);
     std::function<void(QString)> finished;
     std::function<void(QString)> progress;
     std::function<void(QSize)> firstFrame;
@@ -39,6 +40,7 @@ private:
     void releaseInput();
     bool inputReady() const;
     void refreshFrame();
+    void updateStreamTitle();
     QString notice() const;
     QRect viewport() const;
     QSet<int> heldKeys,heldButtons;
@@ -47,6 +49,7 @@ private:
     QTimer refresh;
     QElapsedTimer lastFrame,lastRecovery;
     bool remoteLocked=false, recovering=false, stalled=false, audioAvailable=true;
+    bool secureDesktop=false, seenFrame=false;
     std::thread worker;
     std::atomic<bool> stopping{false}, starting{false};
 };

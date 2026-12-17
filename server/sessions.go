@@ -162,8 +162,8 @@ func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p deviceP
 			return
 		}
 	}
-	tag, err := tx.Exec(ctx, "UPDATE connection_sessions SET state=$3, expires_at=CASE WHEN $3='approved' THEN now()+interval '15 minutes' ELSE expires_at END, ended_at=CASE WHEN $3='approved' THEN NULL ELSE now() END "+
-		"WHERE id=$1 AND expires_at>now() AND (($3='ended' AND state IN ('pending','approved') AND (source_id=$2 OR target_id=$2)) OR ($3 IN ('approved','denied') AND state='pending' AND target_id=$2 AND (invitation OR EXISTS(SELECT 1 FROM device_authorizations g WHERE g.source_id=connection_sessions.source_id AND g.target_id=connection_sessions.target_id))))", id, p.ID, in.State)
+	tag, err := tx.Exec(ctx, "UPDATE connection_sessions SET state=$3, expires_at=CASE WHEN $3='approved' THEN now()+interval '15 minutes' ELSE expires_at END, ended_at=CASE WHEN $3='approved' THEN NULL ELSE now() END, approved_trust_id=CASE WHEN $3='approved' THEN NULLIF($4,'')::uuid ELSE NULL END "+
+		"WHERE id=$1 AND expires_at>now() AND (($3='ended' AND state IN ('pending','approved') AND (source_id=$2 OR target_id=$2)) OR ($3 IN ('approved','denied') AND state='pending' AND target_id=$2 AND (invitation OR EXISTS(SELECT 1 FROM device_authorizations g WHERE g.source_id=connection_sessions.source_id AND g.target_id=connection_sessions.target_id))))", id, p.ID, in.State, in.TrustID)
 	if err != nil {
 		internal(w, err)
 		return

@@ -42,6 +42,8 @@ void Desktop::ready() {
 }
 void Desktop::handleLine(const QByteArray &line) {
     const auto message=QJsonDocument::fromJson(line).object();
+    const auto error=message.value("error").toString();
+    if (!error.isEmpty()) {finish(QString("安全桌面连接失败 · %1").arg(error));return;}
     const auto stage=message.value("stage").toString();
     if (viewing && !stage.isEmpty()) {
         static const QHash<QString,QString> phases{
@@ -49,7 +51,12 @@ void Desktop::handleLine(const QByteArray &line) {
             {"route","正在尝试直连，必要时使用中继…"},{"secure","正在建立加密通道…"},
             {"host","正在等待对方准备桌面…"}
         };
-        if (window && (stage=="locked" || stage=="unlocked")) window->setRemoteLocked(stage=="locked");
+        if (window && stage=="locked") window->setRemoteLocked(true);
+        if (window && stage=="secure_desktop") window->setSecureDesktop(true);
+        if (window && stage=="unlocked") {
+            window->setSecureDesktop(false);
+            window->setRemoteLocked(false);
+        }
         if (progress && phases.contains(stage)) progress(phases.value(stage));
         return;
     }

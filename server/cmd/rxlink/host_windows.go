@@ -49,7 +49,21 @@ func writeHostIdentity(dir string) error {
 	return os.WriteFile(filepath.Join(dir, "server.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
 }
 
-func prepareHost(ctx context.Context) (func(context.Context, string) error, func(), error) {
+func hostJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	limit := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limit.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limit)), uint32(unsafe.Sizeof(limit))); err != nil {
+		windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
+func prepareHost(ctx context.Context, secureHost bool) (func(context.Context, string) error, func(), error) {
 	for _, port := range tcpPorts {
 		l, e := net.Listen("tcp4", addr(false, port))
 		if e != nil {
@@ -62,7 +76,11 @@ func prepareHost(ctx context.Context) (func(context.Context, string) error, func
 		return nil, nil, err
 	}
 	engine := filepath.Join(filepath.Dir(self), "sunshine", "sunshine.exe")
-	dir, err := os.MkdirTemp("", "remotex-session-")
+	var base string
+	if secureHost {
+		base = filepath.Join(filepath.Dir(self), "runtime")
+	}
+	dir, err := os.MkdirTemp(base, "remotex-session-")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -104,14 +122,8 @@ av1_mode = 1
 		return nil, nil, err
 	}
 	// A job closes the host if the desktop application or bridge exits.
-	job, err := windows.CreateJobObject(nil, nil)
+	job, err := hostJob()
 	if err != nil {
-		return nil, nil, err
-	}
-	limit := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
-	limit.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limit)), uint32(unsafe.Sizeof(limit))); err != nil {
-		windows.CloseHandle(job)
 		return nil, nil, err
 	}
 	cmd := exec.CommandContext(ctx, engine, file, "-0")
