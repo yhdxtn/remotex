@@ -41,7 +41,8 @@ $stage = Join-Path $workspace ("stage-" + [guid]::NewGuid().ToString("N"))
 $ninjaPath = (Get-Command $Ninja -CommandType Application -ErrorAction Stop).Source
 Invoke-Checked cmake @('-S', $PSScriptRoot, '-B', $build, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninjaPath",
     "-DCMAKE_PREFIX_PATH=$qt", "-DNATIVE=$native", "-DRX_PORTABLE=$portableMode", '-DRX_WINDOWS_PROBE=OFF', '-DCMAKE_BUILD_TYPE=Release')
-Invoke-Checked cmake @('--build', $build,'--parallel','6')
+# Localized MSVC include output can leave Ninja's header dependencies incomplete.
+Invoke-Checked cmake @('--build', $build,'--clean-first','--parallel','6')
 Invoke-Checked cmake @('--install', $build, '--prefix', $stage)
 if ($Portable) {
     if ([IO.Path]::GetExtension($OutputFile) -ne '.zip') { throw 'Portable output must end in .zip' }
@@ -152,7 +153,7 @@ try {
     $xml.WriteStartElement('Package')
     $xml.WriteAttributeString('Name', 'RemoteX')
     $xml.WriteAttributeString('Manufacturer', 'RemoteX')
-    $xml.WriteAttributeString('Version', '0.4.3')
+    $xml.WriteAttributeString('Version', '0.4.4')
     $xml.WriteAttributeString('UpgradeCode', 'f4a1d046-562b-4f29-87b2-48144c503c35')
     $xml.WriteAttributeString('Scope', 'perUser')
     $xml.WriteStartElement('MajorUpgrade')

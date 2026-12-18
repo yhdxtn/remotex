@@ -1,6 +1,8 @@
 // Adapted from Moonlight Qt NvPairingManager, NvHTTP and IdentityManager.
 // GPL-3.0. RemoteX uses ephemeral client keys and a fixed loopback bridge.
 #include "gamestream.h"
+#include <QDeadlineTimer>
+#include <QThreadPool>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkProxy>
@@ -14,6 +16,7 @@
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
+#include <future>
 #include <memory>
 #include <stdexcept>
 
@@ -26,13 +29,10 @@ QByteArray bytes(BIO *bio) {
     auto length=BIO_get_mem_data(bio,&buffer);
     return QByteArray(buffer,length);
 }
-struct Client {
-    QByteArray cert,key,uid=QUuid::createUuid().toByteArray(QUuid::Id128).left(16);
-    QSslCertificate pinned;
-    QNetworkAccessManager http;
+struct ClientIdentity {
+    QByteArray cert,key;
 
-    Client() {
-        http.setProxy(QNetworkProxy::NoProxy);
+    ClientIdentity() {
         std::unique_ptr<EVP_PKEY,decltype(&EVP_PKEY_free)> pk(EVP_RSA_gen(2048),EVP_PKEY_free);
         std::unique_ptr<X509,decltype(&X509_free)> x(X509_new(),X509_free);
         require(pk && x,"RSA initialization failed");
@@ -52,6 +52,35 @@ struct Client {
         cert=bytes(c.get());
     }
 
+    ~ClientIdentity() {
+        OPENSSL_cleanse(key.data(),key.size());
+    }
+};
+}
+
+class PendingGameStreamIdentity {
+public:
+    std::future<std::unique_ptr<ClientIdentity>> result;
+    QDeadlineTimer deadline{60000};
+};
+
+namespace {
+std::unique_ptr<ClientIdentity> takeIdentity(const std::shared_ptr<PendingGameStreamIdentity> &pending) {
+    if (!pending || !pending->result.valid() || pending->deadline.hasExpired())
+        return std::make_unique<ClientIdentity>();
+    return pending->result.get();
+}
+
+struct Client {
+    std::unique_ptr<ClientIdentity> identity;
+    QByteArray uid=QUuid::createUuid().toByteArray(QUuid::Id128).left(16);
+    QSslCertificate pinned;
+    QNetworkAccessManager http;
+
+    explicit Client(const std::shared_ptr<PendingGameStreamIdentity> &pending):identity(takeIdentity(pending)) {
+        http.setProxy(QNetworkProxy::NoProxy);
+    }
+
     QByteArray send(bool tls,QByteArray path,QByteArray query,const HTTP_REQUEST_DATA *data=nullptr) {
         QByteArray origin=tls?"https://127.0.0.2:47984":"http://127.0.0.2:47989";
         QNetworkRequest req(QUrl::fromEncoded(origin+path+"?"+query));
@@ -60,8 +89,8 @@ struct Client {
         if (tls) {
             require(!pinned.isNull(),"missing host certificate");
             auto ssl=QSslConfiguration::defaultConfiguration();
-            ssl.setLocalCertificate(QSslCertificate(cert));
-            ssl.setPrivateKey(QSslKey(key,QSsl::Rsa));
+            ssl.setLocalCertificate(QSslCertificate(identity->cert));
+            ssl.setPrivateKey(QSslKey(identity->key,QSsl::Rsa));
             ssl.setCaCertificates({pinned});
             req.setSslConfiguration(ssl);
         }
@@ -91,8 +120,8 @@ struct Client {
 
     void pair(const QByteArray &pin) {
         PAIRING_CONFIG config{};
-        config.clientCertPem=cert.constData();
-        config.clientKeyPem=key.constData();
+        config.clientCertPem=identity->cert.constData();
+        config.clientKeyPem=identity->key.constData();
         config.uniqueId=uid.constData();
         config.pin=pin.constData();
         config.clientDeviceName="RemoteX";
@@ -144,8 +173,20 @@ int desktopId(const QByteArray &body) {
     throw std::runtime_error("Desktop unavailable");
 }
 }
-Launch launchDesktop(const QByteArray &pin, StreamQuality quality) {
-    Client client;
+std::shared_ptr<PendingGameStreamIdentity> prepareGameStreamIdentity() {
+    // A packaged task, unlike std::async, never joins on destruction when the
+    // user cancels a connection. The task owns no UI or network objects.
+    std::packaged_task<std::unique_ptr<ClientIdentity>()> task([] {
+        return std::make_unique<ClientIdentity>();
+    });
+    auto pending=std::make_shared<PendingGameStreamIdentity>();
+    pending->result=task.get_future();
+    if (!QThreadPool::globalInstance()->tryStart(std::move(task))) return {};
+    return pending;
+}
+
+Launch launchDesktop(const QByteArray &pin, StreamProfile profile, std::shared_ptr<PendingGameStreamIdentity> pending) {
+    Client client(pending);
     client.pair(pin);
     auto info=client.get("/serverinfo");
     auto app=desktopId(client.get("/applist"));
@@ -155,12 +196,15 @@ Launch launchDesktop(const QByteArray &pin, StreamQuality quality) {
     launch.codecs=field(info,"ServerCodecModeSupport").toInt();
     auto &cfg=launch.stream;
     LiInitializeStreamConfiguration(&cfg);
-    const bool clear=quality==StreamQuality::Clear;
-    cfg.width=clear?1920:1280;
-    cfg.height=clear?1080:720;
-    cfg.fps=30;
-    cfg.bitrate=clear?14000:6500;
-    cfg.packetSize=960;
+    cfg.width=profile.width;
+    cfg.height=profile.height;
+    cfg.fps=profile.fps;
+    cfg.bitrate=profile.bitrateKbps;
+    // Moonlight subtracts the encryption header. Leave space for 16 bytes
+    // of RTP framing within rxlink's 1100-byte datagram payload.
+    // At least two FEC packets per frame are padded to packet size. On a
+    // narrow link smaller packets keep that fixed overhead in check.
+    cfg.packetSize=profile.bitrateKbps<4000 ? 576 : 1072;
     cfg.audioConfiguration=AUDIO_CONFIGURATION_STEREO;
     cfg.supportedVideoFormats=VIDEO_FORMAT_H264;
     cfg.streamingRemotely=STREAM_CFG_REMOTE;

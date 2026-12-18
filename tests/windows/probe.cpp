@@ -1,4 +1,6 @@
 #include <QApplication>
+#include <QEventLoop>
+#include <algorithm>
 #include <QFile>
 #include <QTextStream>
 #include <QSslConfiguration>
@@ -25,6 +27,7 @@
 #include <QCheckBox>
 #include <QStackedWidget>
 #include <QClipboard>
+#include <qt_windows.h>
 #include <QHeaderView>
 #include <QFormLayout>
 #include <QJsonDocument>
@@ -38,6 +41,9 @@
 #include <QTemporaryDir>
 #include <QTreeWidget>
 #include "desktop.h"
+#include "workspace.h"
+#include <QScrollBar>
+#include <QTextDocument>
 #include <cmath>
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -65,15 +71,20 @@ public:
             QApplication::clipboard()->setMimeData(original.release());
         }
     }
+    bool activateShare() {return tools.shared.setRoot(folder.path());}
     bool prepare() {
         if (!folder.isValid() || !QDir(folder.path()).mkdir("Upload")) return false;
         if (!nonce.isEmpty()) {
+            const auto forward=tools.send;
+            tools.send=[forward](QJsonObject message){
+                if (message.contains("clipboard")) record("Clipboard update submitted to transport");
+                forward(message);
+            };
             original=std::make_unique<QMimeData>();
             const auto *clipboard=QApplication::clipboard()->mimeData();
             if (clipboard) for (const auto &type:clipboard->formats()) original->setData(type,clipboard->data(type));
         }
         if (host) {
-            if (!tools.shared.setRoot(folder.path())) return false;
             return write("return.bin",data('R'));
         }
         return write("return.bin","original") && write("Upload/payload.bin",data('S')) && write("Upload/empty.txt",{});
@@ -82,12 +93,27 @@ public:
         if (!tools.available()) return;
         const auto outbound=QString("RemoteX 剪贴板验证 📋\n%1 controller").arg(nonce);
         const auto inbound=QString("RemoteX 剪贴板验证 📋\n%1 receiver").arg(nonce);
+        QString clipboardText;
+        const bool canCopy=(!clipboardOk || (host && lastReceipt!=GetClipboardSequenceNumber())) && OpenClipboard(nullptr);
+        if (!canCopy && !clipboardOk && !reportedBusy) {
+            reportedBusy=true;
+            record("Windows clipboard busy before copy");
+        }
+        if (canCopy) {
+            CloseClipboard();
+            clipboardText=QApplication::clipboard()->text().replace("\r\n","\n");
+        }
         if (host) {
-            if (!clipboardOk && QApplication::clipboard()->text()==outbound) {
-                clipboardOk=true;
-                QApplication::clipboard()->setText(inbound);
-                record("Unicode clipboard received and sent back");
+            if (!clipboardOk && clipboardText.contains(nonce) && clipboardText!=outbound && !unexpectedText) {
+                record("Clipboard text included test marker but text differed");
+                unexpectedText=true;
             }
+            if (clipboardText==outbound) {
+                QApplication::clipboard()->setText(inbound);
+                clipboardOk=QApplication::clipboard()->text().replace("\r\n","\n")==inbound;
+                if (clipboardOk) record("Unicode clipboard received and sent back");
+            }
+            if (canCopy) lastReceipt=GetClipboardSequenceNumber();
             if (!filesOk && read("Upload (1)/payload.bin")==data('S') && QFileInfo::exists(folder.filePath("Upload (1)/empty.txt"))) {
                 filesOk=true;
                 record("Uploaded folder verified including empty file and conflict suffix");
@@ -98,12 +124,14 @@ public:
             window=makeFileBrowser(owner,&tools,folder.path());
             window->show();
         }
-        if (!clipboardOk && QApplication::clipboard()->text()==inbound) {
+        if (!clipboardOk && clipboardText==inbound) {
             clipboardOk=true;
             record("Unicode clipboard round trip verified");
         }
-        if (!clipboardOk && (!copy.isValid() || copy.elapsed()>1500)) {
+        if (canCopy && !clipboardOk && (!copy.isValid() || copy.elapsed()>3500)) {
             QApplication::clipboard()->setText(outbound);
+            record(QApplication::clipboard()->text().contains(nonce)
+                   ? "Test text copied on controller" : "Local clipboard write failed");
             copy.restart();
         }
         auto *local=window->findChild<QTreeWidget*>("localFiles");
@@ -132,6 +160,26 @@ public:
     }
     static int localFileTest(QApplication &app) {
         QWidget shell;
+        {
+            QTemporaryDir first,second;
+            QJsonObject reply;
+            SessionTools authority(&shell);
+            authority.start(false);
+            authority.setChannel(true);
+            authority.setUnlocked(true);
+            authority.send=[&](QJsonObject message){reply=message;};
+            const QJsonObject request{{"id",1},{"request",QJsonObject{{"op","list"}}}};
+            if (!authority.changeShare(first.path())) return 12;
+            authority.receive(request);
+            if (!authority.changeShare(second.path())) return 13;
+            if (reply["result"].toObject()["error"].toString().isEmpty()) return 14;
+            const auto expected=reply;
+            reply={};
+            authority.receive(request);
+            if (reply!=expected) return 15;
+            authority.stop();
+            if (!authority.shared.rootPath().isEmpty()) return 16;
+        }
         Desktop receiver(&shell),sender(&shell);
         ToolsProbe host(receiver,true,{}),viewer(sender,false,{});
         receiver.tools.start(false);
@@ -142,12 +190,18 @@ public:
         }
         receiver.tools.send=[&](QJsonObject message){QTimer::singleShot(0,&shell,[&,message]{sender.tools.receive(message);});};
         sender.tools.send=[&](QJsonObject message){QTimer::singleShot(0,&shell,[&,message]{receiver.tools.receive(message);});};
-        if (!host.prepare() || !viewer.prepare()) return 9;
+        if (!host.prepare() || !host.activateShare() || !viewer.prepare()) return 9;
         QTimer tick;
         QObject::connect(&tick,&QTimer::timeout,&app,[&]{
             host.tick(&shell);
             viewer.tick(&shell);
-            if (host.passed() && viewer.passed()) app.exit(0);
+            if (host.passed() && viewer.passed()) {
+                if (app.arguments().contains("--snapshot") && viewer.window && !viewer.window->grab().save("files.png")) {
+                    app.exit(11);
+                    return;
+                }
+                app.exit(0);
+            }
         });
         QTimer::singleShot(8000,&app,[&]{record(viewer.details());app.exit(10);});
         tick.start(100);
@@ -181,24 +235,46 @@ private:
         }
         return false;
     }
+    DWORD lastReceipt=0;
     SessionTools &tools;
-    bool host,clipboardOk=false,filesOk=false;
+    bool host,clipboardOk=false,filesOk=false,reportedBusy=false;
     QString nonce;
     QTemporaryDir folder;
     QPointer<QDialog> window;
     std::unique_ptr<QMimeData> original;
+    bool unexpectedText=false;
     QElapsedTimer copy;
     int phase=0;
 };
 
 class Pattern : public QWidget {
 public:
+    Pattern() {
+        animate.setTimerType(Qt::PreciseTimer);
+        connect(&animate,&QTimer::timeout,this,[this]{update();});
+    }
     int mouse=0,keys=0;
+    QTimer animate;
+    QElapsedTimer movement;
+    void showEvent(QShowEvent *event) override {
+        QWidget::showEvent(event);
+        movement.start();
+        animate.start(5);
+        record(QString("Pattern display %1 Hz").arg(screen()->refreshRate()));
+    }
     void paintEvent(QPaintEvent*)override{
         QPainter p(this);
         p.fillRect(rect(),QColor(20,120,210));
         p.fillRect(0,0,width()/2,height()/2,QColor(230,40,80));
         p.fillRect(width()/2,height()/2,width()/2,height()/2,QColor(35,195,65));
+        // Keep the capture moving while preserving the two colour probes.
+        const int offset=int(movement.elapsed()*2%144);
+        for (int x=offset-144;x<width();x+=144) {
+            p.fillRect(x,height()*3/5,74,height()/10,QColor(249,182,39));
+            p.fillRect(width()-x,height()*4/5,26,height()/9,QColor(155,59,217));
+        }
+        p.fillRect(width()*2/5,height()/4,width()/5,height()/6,
+                   mouse && (keys%2)?Qt::white:Qt::black);
         p.setPen(Qt::white);
         p.setFont(QFont("Segoe UI",25));
         p.drawText(rect(),Qt::AlignCenter,"RemoteX  ·  Windows test  "+QTime::currentTime().toString("hh:mm:ss.zzz")+
@@ -213,17 +289,221 @@ public:
         if(e->key()==Qt::Key_F15){++keys; record("F15 received");}
     }
 };
+// Time the app-level path from sending input through capture, encoding, transport,
+// decoding and the next matching Qt paint. Physical display scanout is excluded.
+class InputRoundTrip final : public QObject {
+public:
+    void sent(const QImage &picture) {
+        expectWhite=!white(picture);
+        elapsed.start();
+    }
+    bool awaiting() {
+        if (elapsed.isValid() && elapsed.elapsed()>=2000) {
+            ++timeouts;
+            elapsed.invalidate();
+        }
+        return elapsed.isValid();
+    }
+    bool received() const {return !times.empty();}
+    void report() {
+        const bool pending=awaiting();
+        record(QString("Input timeouts=%1 pending=%2").arg(timeouts).arg(pending));
+        if (times.empty()) {record("No input echo received");return;}
+        std::sort(times.begin(),times.end());
+        record(QString("Input to matching paint count=%1 median=%2 ms p95=%3 ms")
+               .arg(times.size()).arg(times[(times.size()-1)/2]).arg(times[(times.size()*95-1)/100]));
+    }
+protected:
+    bool eventFilter(QObject *object,QEvent *event) override {
+        if (event->type()==QEvent::Paint && awaiting()) {
+            const auto picture=static_cast<Viewer*>(object)->currentFrame();
+            if (picture.isNull()) return false;
+            if (white(picture)==expectWhite) {
+                times.append(elapsed.nsecsElapsed()/1000000.0);
+                elapsed.invalidate();
+            }
+        }
+        return false;
+    }
+private:
+    static bool white(const QImage &picture) {
+        return picture.pixelColor(picture.width()/2,36*picture.height()/100).lightness()>200;
+    }
+    bool expectWhite=false;
+    int timeouts=0;
+    QElapsedTimer elapsed;
+    QList<double> times;
+};
+
+// Exercise the production widgets without enrolling the test executable as a real receiver.
+static int localUiTest(QApplication &app) {
+#ifdef RX_PORTABLE
+    if (QFileInfo::exists(portable::config())) return 10;
+#endif
+    Window w;
+    w.timer.stop();
+    w.working=true;
+    w.remember->setChecked(false);
+    w.show();
+    auto inspect=[&](const QString &page) {
+        QEventLoop settle;
+        QTimer::singleShot(300,&settle,&QEventLoop::quit);
+        settle.exec();
+        record(QString("%1 %2x%3").arg(page).arg(w.width()).arg(w.height()));
+        return !app.arguments().contains("--snapshot") || w.grab().save(page+".png");
+    };
+    w.localCode="872391406";
+    w.deviceId="ui-test-local";
+    w.lastHeartbeat.start();
+    w.updateActions();
+    if (!w.copyButton->isEnabled() || ui::mascot(96).isNull() || !inspect("home") ||
+        w.email->isVisible() || !w.openLoginButton->isVisible()) return 11;
+    const auto initialSize=w.size();
+    w.openLoginButton->click();
+    if (!inspect("login") || !w.email->isVisible() || w.email->window()!=&w || w.copyButton->isVisible() ||
+        w.size()!=initialSize || w.openLoginButton->isVisible()) return 27;
+    w.resize(950,610);
+    w.server->show();
+    w.loginButton->click();
+    if (!w.loginFeedback.isVisible() || w.signing || !inspect("login-error") || w.size()!=QSize(950,610)) return 28;
+    w.email->setText("test@example.test");
+    w.password->setText("local-only");
+    w.enrolling=true;
+    w.loginButton->click();
+    if (!w.signing || !w.queuedLogin || !w.loginBack->isEnabled()) return 35;
+    w.loginBack->click();
+    w.enrolling=false;
+    if (w.signing || w.queuedLogin) return 36;
+    if (!w.password->text().isEmpty() || !w.copyButton->isVisible() || w.loginFeedback.isVisible()) return 29;
+    w.resize(initialSize);
+    w.openLoginButton->click();
+    w.server->setText("https://127.0.0.1:1");
+    w.password->setText("local-only");
+    w.loginButton->click();
+    if (!w.signing || !w.loginReply) return 37;
+    QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+    QApplication::sendEvent(w.email,&escape);
+    app.processEvents();
+    if (w.email->isVisible() || !w.openLoginButton->isVisible() || w.signing || w.loginReply ||
+        w.loginFeedback.isVisible() || !w.password->text().isEmpty() || !w.access.isEmpty()) return 30;
+    w.openLoginButton->click();
+    record("Same-window login, validation, cancel queued and pending login, password clear and Escape verified");
+    w.access="ui-test";
+    w.setAccountLabel("demo@example.test");
+    auto device=[](QString id,QString name,QString code,bool online){
+        return QJsonObject{{"id",id},{"name",name},{"code",code},{"online",online},
+                           {"os","Windows"},{"version",RX_VERSION}};
+    };
+    w.deviceData={device(w.deviceId,"旅行笔记本",w.localCode,true),
+                  device("ui-test-work","工作室电脑","467812905",true),
+                  device("ui-test-family","客厅电脑","260548179",false)};
+    w.home();
+    w.updateActions();
+    w.renderDevices();
+    if (w.quality->checkedId()!=0) return 19;
+    w.quality->button(2)->setChecked(true);
+    const auto selectedProfile=streamProfile(static_cast<StreamQuality>(w.quality->checkedId()));
+    if (selectedProfile.fps!=120 || selectedProfile.width!=1920 || selectedProfile.height!=1080 || w.quality->button(0)->isChecked()) return 26;
+    const auto narrow=streamProfile(StreamQuality::Competitive,3000);
+    if (narrow.fps!=60 || narrow.height!=720 || narrow.bitrateKbps!=1800) return 31;
+    const auto fast=streamProfile(StreamQuality::Competitive,65000);
+    if (fast.fps!=120 || fast.height!=1080 || fast.bitrateKbps!=28000) return 32;
+    const auto clear=streamProfile(StreamQuality::Clear,2000);
+    if (clear.height!=1080 || clear.fps!=30 || clear.bitrateKbps!=1200) return 33;
+    const auto smooth=streamProfile(StreamQuality::Smooth,65000);
+    if (smooth.fps!=60 || smooth.height!=720 || smooth.bitrateKbps!=8000) return 34;
+    if (!inspect("devices") || w.selected(w.devices)!="ui-test-work" || !w.connectButton->isEnabled()) return 12;
+    w.quality->button(1)->setChecked(true);
+    if (w.quality->checkedId()!=1 || w.quality->button(0)->isChecked()) return 20;
+    w.resize(950,610);
+    if (!inspect("compact") || w.width()>950 || w.height()>610) return 13;
+    w.search->setText("260 548 179");
+    if (w.devices.rowCount()!=1 || w.selected(w.devices)!="ui-test-family" || w.connectButton->isEnabled()) return 14;
+    w.search->setText("none");
+    if (w.devices.rowCount()!=0 || w.copyId->isEnabled()) return 15;
+    w.search->clear();
+    for (int i=0;i<40;++i) {
+        const auto index=QString::number(i);
+        w.deviceData.append(device("test-"+index,"Test "+index,QString::number(100000000+i),true));
+    }
+    w.renderDevices();
+    w.devices.selectRow(21);
+    app.processEvents();
+    auto *bar=w.devices.verticalScrollBar();
+    bar->setValue(340);
+    QPersistentModelIndex selected(w.devices.currentIndex());
+    const auto peer=w.selected(w.devices);
+    auto changed=w.deviceData[21].toObject();
+    changed["online"]=false;
+    w.deviceData[21]=changed;
+    w.renderDevices();
+    app.processEvents();
+    if (!selected.isValid() || w.selected(w.devices)!=peer || bar->value()!=340 || w.connectButton->isEnabled()) return 16;
+    int changes=0;
+    auto *model=w.devices.model();
+    QObject guard;
+    QObject::connect(model,&QAbstractItemModel::dataChanged,&guard,[&]{++changes;});
+    QObject::connect(model,&QAbstractItemModel::rowsInserted,&guard,[&]{++changes;});
+    QObject::connect(model,&QAbstractItemModel::rowsRemoved,&guard,[&]{++changes;});
+    QObject::connect(model,&QAbstractItemModel::modelReset,&guard,[&]{++changes;});
+    QElapsedTimer elapsed;
+    elapsed.start();
+    for (int i=0;i<100;++i) {
+        changed["last_seen"]=i;
+        w.deviceData[21]=changed;
+        w.renderDevices();
+    }
+    record(QString("100 refreshes, 43 devices, %1 model updates in %2 ms").arg(changes).arg(elapsed.elapsed()));
+    if (changes || !selected.isValid() || bar->value()!=340) return 21;
+    w.devices.selectRow(1);
+    w.connectionTitle->setText("正在连接  467 812 905");
+    w.connectStarted.start();
+    w.statusPanel->hide();
+    w.connectionPanel->show();
+    w.setConnectionPhase("正在建立加密连接…");
+    if (!inspect("progress") || w.height()>610 || !w.cancelConnection->isVisible()) return 17;
+    w.endProgress();
+    if (!w.statusPanel->isVisible() || w.connectionPanel->isVisible()) return 18;
+    record("Workspace layout, device filter, selection, scroll and status verified");
+    Viewer screen(&w);
+    screen.show();
+    app.processEvents();
+    if (app.arguments().contains("--snapshot") && !screen.grab().save("pairing.png")) return 22;
+    int framesStarted=0;
+    screen.firstFrame=[&](QSize){++framesStarted;};
+    QImage frame(64,36,QImage::Format_RGB32);
+    for (int i=0;i<100;++i) {
+        frame.fill(qRgb(i,0,0));
+        screen.present(frame);
+    }
+    app.processEvents();
+    if (framesStarted!=1 || screen.currentFrame().pixelColor(0,0).red()!=99) return 23;
+    screen.setRemoteLocked(true);
+    screen.present(frame);
+    app.processEvents();
+    if (!screen.currentFrame().isNull()) return 24;
+    screen.setRemoteLocked(false);
+    screen.present(frame);
+    app.processEvents();
+    if (framesStarted!=1 || screen.currentFrame().isNull()) return 25;
+    record("Latest frame displayed after burst, cleared on lock and recovered on unlock");
+    return 0;
+}
+
 int main(int argc,char**argv){
     QApplication app(argc,argv);
+    app.styleHints()->setColorScheme(Qt::ColorScheme::Light);
     if (app.arguments().contains("--local-files")) return ToolsProbe::localFileTest(app);
     QSslSocket::setActiveBackend("openssl");
     app.setOrganizationName("RemoteX-Lab");
     app.setApplicationName("TwoWindowsProbe");
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,QDir::currentPath());
+    if (app.arguments().contains("--local-ui")) return localUiTest(app);
     QFile cfg("probe.json");
     if (!cfg.open(QIODevice::ReadOnly))return 2;
     auto data=QJsonDocument::fromJson(cfg.readAll()).object();
+    cfg.close();
     const bool host=data["host"].toBool();
     const bool guest=host && data["guest"].toBool();
     if(!data["email"].toString().endsWith("@example.test") || data["peer"].toString().isEmpty()
@@ -240,15 +520,26 @@ int main(int argc,char**argv){
     if(!guest)settings.setValue(profile+"/device",protectSecret(data["credential"].toString().toLatin1()));
     settings.setValue("remember",false);
     Window w;
+    const bool competitive=data["competitive"].toBool();
+    if (competitive) w.quality->button(int(StreamQuality::Competitive))->setChecked(true);
     const auto nonce=data["tools_probe"].toString();
     std::unique_ptr<ToolsProbe> tools;
     if (!nonce.isEmpty()) {
         tools=std::make_unique<ToolsProbe>(w.desktop,host,nonce);
         if (!tools->prepare()) return 9;
+        if (host) {
+            const auto sharing=w.desktop.sharing;
+            w.desktop.sharing=[&,sharing](bool active){
+                if (active && !tools->activateShare()) app.exit(9);
+                sharing(active);
+            };
+        }
     }
     w.show();
     w.server->setText(origin);
     if(!guest){
+        w.openLoginButton->click();
+        if (!w.email->isVisible()) return 27;
         w.email->setText(email);
         w.password->setText(data["password"].toString());
         w.loginButton->click();
@@ -258,7 +549,11 @@ int main(int argc,char**argv){
     bool passed=false;
     bool clicked=false,started=false,pressed=false,announced=false,firstFrame=false;
     QTimer tick;
-    QElapsedTimer clock,live;
+    QElapsedTimer clock,live,frameClock,lastInput;
+    InputRoundTrip roundTrip;
+    int lastInputPaint=0;
+    int initialDecoded=0,initialPainted=0,initialConverted=0,initialRefreshed=0;
+    quint64 initialDrawingUs=0;
     clock.start();
     Pattern pattern;
     SDL_AudioDeviceID tone=0;
@@ -279,7 +574,6 @@ int main(int argc,char**argv){
                 pattern.raise();
                 pattern.activateWindow();
             }
-            pattern.update();
             if(started && !tone && w.status.text().contains("·")){
                 SDL_SetMainReady();
                 SDL_InitSubSystem(SDL_INIT_AUDIO);
@@ -296,24 +590,75 @@ int main(int argc,char**argv){
         }
         if(auto *screen=w.desktop.screen()){
             if(!live.isValid()) live.start();
-            if(live.elapsed()>12000 && (!tools || tools->passed())){record("ending");w.decide("ended");return;}
+            if (firstFrame && frameClock.elapsed()>=10000 &&
+                (!tools || tools->passed() || frameClock.elapsed()>=25000)) {
+                if (tools && !tools->passed()) record("Session tools did not finish");
+                if (auto *hint=screen->findChild<QLabel*>("clipboardNotice"); hint && hint->isVisible())
+                    record("Windows clipboard busy notice visible");
+                const auto seconds=frameClock.elapsed()/1000.0;
+                const auto decoded=(screen->frames.load()-initialDecoded)/seconds;
+                const auto painted=(screen->presentedFrames()-initialPainted)/seconds;
+                record(QString("Motion %1 s decoded=%2 fps painted=%3 fps")
+                       .arg(seconds,0,'f',2).arg(decoded,0,'f',1).arg(painted,0,'f',1));
+                record(QString("Frame path converted=%1/s GUI=%2/s draw=%3 ms")
+                       .arg((screen->converted.load()-initialConverted)/seconds,0,'f',1)
+                       .arg((screen->refreshed-initialRefreshed)/seconds,0,'f',1)
+                       .arg((screen->drawingUs-initialDrawingUs)/1000.0/std::max(1,screen->presentedFrames()-initialPainted),0,'f',2));
+                roundTrip.report();
+                passed=passed && roundTrip.received();
+                if (auto *hud=screen->findChild<QLabel*>("performanceHud"); hud && hud->isVisible())
+                    record("Performance panel: "+hud->text().replace('\n'," "));
+                record("ending");w.decide("ended");return;
+            }
             auto image=screen->currentFrame();
             if(!image.isNull()){
                 if(!firstFrame){
                     firstFrame=true;
+                    frameClock.start();
+                    initialDecoded=screen->frames.load();
+                    initialConverted=screen->converted.load();
+                    initialRefreshed=screen->refreshed;
+                    initialDrawingUs=screen->drawingUs;
+                    initialPainted=screen->presentedFrames();
+                    screen->installEventFilter(&roundTrip);
+                    const auto target=screen->requestedStream();
+                    record(QString("Target=%1 fps display=%2 Hz request=%3x%4 %5 kbps").arg(target.fps)
+                           .arg(screen->screen()->refreshRate()).arg(target.width).arg(target.height).arg(target.bitrateKbps));
                     if(!w.connectionPanel->isHidden()){record("connection progress remained visible after first frame");app.exit(8);return;}
                     record("first frame displayed; connection progress cleared");
                 }
                 auto c=image.pixelColor(image.width()/4,image.height()/4);
                 auto d=image.pixelColor(image.width()*3/4,image.height()*3/4);
-                if(!pressed&&screen->connected&&c.red()>170&&c.green()<95&&d.green()>130&&d.red()<90){
+                const bool matched=screen->connected && c.red()>170 && c.green()<95 && d.green()>130 && d.red()<90;
+                if(!pressed && matched){
                     pressed=true;
                     record("test pattern matched");
+                    if (competitive) {
+                        screen->raise();
+                        screen->activateWindow();
+                        QKeyEvent metrics(QEvent::KeyPress,Qt::Key_F8,Qt::NoModifier);
+                        QApplication::sendEvent(screen,&metrics);
+                        if (screen->isActiveWindow()) {
+                            QKeyEvent capture(QEvent::KeyPress,Qt::Key_F7,Qt::NoModifier);
+                            QApplication::sendEvent(screen,&capture);
+                            const bool captured=screen->windowTitle().contains("释放鼠标");
+                            QFocusEvent lost(QEvent::FocusOut);
+                            QApplication::sendEvent(screen,&lost);
+                            if (captured && screen->windowTitle().contains("游戏鼠标")) record("Game mouse enabled and released on focus loss");
+                            else record("Game mouse capture unavailable");
+                        }
+                    }
                     QPointF pt(screen->width()/2,screen->height()/2);
                     for(auto type:{QEvent::MouseMove,QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
                         QMouseEvent e(type,pt,pt,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
                         QApplication::sendEvent(screen,&e);
                     }
+                }
+                if (pressed && matched && !roundTrip.awaiting() && screen->presentedFrames()>lastInputPaint &&
+                    (!lastInput.isValid() || (competitive && lastInput.elapsed()>=450))) {
+                    lastInputPaint=screen->presentedFrames();
+                    lastInput.start();
+                    roundTrip.sent(image);
                     for(auto type:{QEvent::KeyPress,QEvent::KeyRelease}){
                         QKeyEvent e(type,Qt::Key_F15,Qt::NoModifier,0,0x7e,0);
                         QApplication::sendEvent(screen,&e);
@@ -322,7 +667,9 @@ int main(int argc,char**argv){
                 if(live.elapsed()%1000<200){
                     const QString summary=QString("%1x%2 frames=%3 audio=%4 peak=%5 SDL_consumed=%6").arg(image.width()).arg(image.height()).arg(screen->frames.load()).arg(screen->samples.load()).arg(screen->peak.load()).arg(screen->played.load());
                     record(summary);
-                    if(pressed && image.size()==QSize(1920,1080) && screen->frames>30 && screen->peak>200 && screen->played>48000)passed=true;
+                    const auto target=screen->requestedStream();
+                    if(pressed && image.size()==QSize(target.width,target.height) && screen->frames>30 &&
+                       screen->peak>200 && screen->played>48000 && roundTrip.received()) passed=true;
                 }
             }
         }

@@ -66,6 +66,17 @@ QString FileShare::resolve(const QString &relative) const {
     return path;
 }
 
+QFuture<QJsonObject> FileShare::listAsync(const QJsonObject &request) const {
+    // Only carry values to the worker. Source and destination files stay on the session thread.
+    return QtFuture::makeReadyVoidFuture().then(QtFuture::Launch::Async,[base=root,request]{
+        FileShare snapshot;
+        snapshot.root=base;
+        const auto path=snapshot.resolve(request.value("path").toString());
+        if (path.isEmpty()) return error("路径已失效或不在共享范围内");
+        return snapshot.list(path,request.value("page").toInt(0));
+    });
+}
+
 QJsonObject FileShare::list(const QString &folder,int start) const {
     if (!QFileInfo(folder).isDir() || !QFileInfo(folder).isReadable() || start<0) return error("无法读取此目录");
     const auto entries=QDir(folder).entryInfoList(QDir::AllEntries|QDir::NoDotAndDotDot,
@@ -95,7 +106,7 @@ QJsonObject FileShare::beginRead(const QString &path) {
 QJsonObject FileShare::readBlock(qint64 offset) {
     const QFileInfo info(source.fileName());
     if (!source.isOpen() || !isOrdinary(source.fileName()) || !info.isFile() ||
-        source.size()!=size || stamp(info)!=modified || offset<0 || offset>size || !source.seek(offset)) {
+        source.size()!=size || stamp(info)!=modified || offset<0 || offset>size || (source.pos()!=offset && !source.seek(offset))) {
         return error("源文件已变化或无法读取");
     }
     const auto length=qMin(blockSize,size-offset);

@@ -1,5 +1,6 @@
 #pragma once
 #include <QFile>
+#include <QFuture>
 #include <QJsonObject>
 #include <QTemporaryFile>
 #include <memory>
@@ -11,7 +12,9 @@ public:
     bool setRoot(const QString &folder);
     QString rootPath() const {return root;}
     QJsonObject execute(const QJsonObject &request);
+    QFuture<QJsonObject> listAsync(const QJsonObject &request) const;
     void reset();
+    void clearRoot() { reset(); root.clear(); }
 private:
     QString resolve(const QString &relative) const;
     QJsonObject list(const QString &folder,int start) const;

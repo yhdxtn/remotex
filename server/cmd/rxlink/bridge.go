@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -104,45 +105,70 @@ func sendTCP(ctx context.Context, q *quic.Conn, listener net.Listener, index int
 
 type flow struct {
 	socket *net.UDPConn
-	peer   atomic.Pointer[net.UDPAddr]
+	peer   atomic.Pointer[netip.AddrPort]
 }
 
-const payloadSize = 1100
+const (
+	frameHeaderSize = 7
+	payloadSize     = 1100
+	maxFragments    = 8
+)
 
 func (f *flow) upload(q *quic.Conn, viewer bool, index byte) error {
-	packet := make([]byte, 8192)
+	buffer := make([]byte, frameHeaderSize+8192)
+	payload := buffer[frameHeaderSize:]
 	var seq uint32
 	for {
-		n, from, err := f.socket.ReadFromUDP(packet)
+		var n int
+		var err error
+		var from netip.AddrPort
+		if viewer {
+			n, from, err = f.socket.ReadFromUDPAddrPort(payload)
+		} else {
+			n, err = f.socket.Read(payload)
+		}
 		if err != nil {
 			return err
 		}
 		if viewer {
-			f.peer.Store(from)
-		}
-		seq++
-		for pos := 0; pos < n; pos += payloadSize {
-			end := min(n, pos+payloadSize)
-			frame := make([]byte, 7+end-pos)
-			frame[0] = index
-			binary.BigEndian.PutUint32(frame[1:5], seq)
-			frame[5], frame[6] = byte(pos/payloadSize), byte((n+payloadSize-1)/payloadSize)
-			copy(frame[7:], packet[pos:end])
-			if err = q.SendDatagram(frame); err != nil {
-				return err
+			if current := f.peer.Load(); current == nil || *current != from {
+				peer := from
+				f.peer.Store(&peer)
 			}
 		}
+		seq++
+		if err := sendFragments(buffer[:frameHeaderSize+n], index, seq, q.SendDatagram); err != nil {
+			return err
+		}
 	}
+}
+
+// The first header uses reserved space. Each later header reuses the tail of
+// the previous fragment. quic-go v0.66.0 copies data before SendDatagram returns.
+func sendFragments(buffer []byte, index byte, seq uint32, send func([]byte) error) error {
+	n := len(buffer) - frameHeaderSize
+	count := byte((n + payloadSize - 1) / payloadSize)
+	for pos := 0; pos < n; pos += payloadSize {
+		end := min(n, pos+payloadSize)
+		frame := buffer[pos : frameHeaderSize+end]
+		frame[0] = index
+		binary.BigEndian.PutUint32(frame[1:5], seq)
+		frame[5], frame[6] = byte(pos/payloadSize), count
+		if err := send(frame); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type fragmentSet struct {
 	seq   uint32
 	count byte
-	parts [8][]byte
+	parts [maxFragments][]byte
 }
 
-func (s *fragmentSet) add(seq uint32, index, count byte, data []byte) []byte {
-	if count < 1 || count > 8 || index >= count || len(data) > payloadSize {
+func (s *fragmentSet) add(seq uint32, index, count byte, data, scratch []byte) []byte {
+	if count < 1 || count > maxFragments || index >= count || len(data) > payloadSize {
 		return nil
 	}
 	if count == 1 {
@@ -157,7 +183,7 @@ func (s *fragmentSet) add(seq uint32, index, count byte, data []byte) []byte {
 			return nil
 		}
 	}
-	var packet []byte
+	packet := scratch[:0]
 	for _, part := range s.parts[:count] {
 		packet = append(packet, part...)
 	}
@@ -167,23 +193,25 @@ func (s *fragmentSet) add(seq uint32, index, count byte, data []byte) []byte {
 
 func download(ctx context.Context, q *quic.Conn, viewer bool, flows []*flow) error {
 	var pending [3][64]fragmentSet
+	// Both UDP writes complete before this goroutine reuses the assembly buffer.
+	scratch := make([]byte, 0, maxFragments*payloadSize)
 	for {
 		msg, err := q.ReceiveDatagram(ctx)
 		if err != nil {
 			return err
 		}
-		if len(msg) < 8 || int(msg[0]) >= len(flows) {
+		if len(msg) <= frameHeaderSize || int(msg[0]) >= len(flows) {
 			continue
 		}
 		f := flows[msg[0]]
 		seq := binary.BigEndian.Uint32(msg[1:5])
-		packet := pending[msg[0]][seq%64].add(seq, msg[5], msg[6], msg[7:])
+		packet := pending[msg[0]][seq%64].add(seq, msg[5], msg[6], msg[frameHeaderSize:], scratch)
 		if packet == nil {
 			continue
 		}
 		if viewer {
 			if peer := f.peer.Load(); peer != nil {
-				_, err = f.socket.WriteToUDP(packet, peer)
+				_, err = f.socket.WriteToUDPAddrPort(packet, *peer)
 			}
 		} else {
 			_, err = f.socket.Write(packet)

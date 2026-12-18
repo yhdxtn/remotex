@@ -1,4 +1,5 @@
 #pragma once
+#include <QImage>
 #include <QWidget>
 #include <QSet>
 #include <QTimer>
@@ -9,14 +10,17 @@
 #include <functional>
 #include <thread>
 class QToolButton;
+class QLabel;
 
 class Viewer final : public QWidget {
 public:
     explicit Viewer(QWidget *owner);
     ~Viewer() override;
-    void begin(QByteArray pin,StreamQuality quality);
+    void begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::shared_ptr<PendingGameStreamIdentity> identity={});
+    StreamProfile requestedStream() const {return requested;}
     void stop();
-    void present(QImage frame);
+    void present(QImage frame,quint64 queuedAtUs=0);
+    int presentedFrames() const {return painted.load(std::memory_order_relaxed);}
     void setRemoteLocked(bool locked);
     void setSecureDesktop(bool enabled);
     void showTools(bool enabled);
@@ -25,11 +29,16 @@ public:
     std::function<void(QString)> progress;
     std::function<void(QSize)> firstFrame;
     std::atomic<int> frames{0}, samples{0}, peak{0}, queued{0}, played{0};
+    std::atomic<int> converted{0};
+    int refreshed=0;
+    quint64 drawingUs=0;
     std::atomic<bool> connected{false};
     QImage currentFrame() const {return shown;}
 protected:
+    bool nativeEvent(const QByteArray &, void *, qintptr *) override;
     void paintEvent(QPaintEvent *) override;
     void closeEvent(QCloseEvent *) override;
+    void hideEvent(QHideEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
     void keyReleaseEvent(QKeyEvent *) override;
     void focusOutEvent(QFocusEvent *) override;
@@ -41,17 +50,44 @@ private:
     void key(QKeyEvent *,bool);
     void button(QMouseEvent *,bool);
     void releaseInput();
+    void setGameMouse(bool enable);
+    void gameMouseUnavailable();
+    bool gameMouse=false;
+    QPoint previousCursor;
     bool inputReady() const;
     void refreshFrame();
+    void checkStream();
+    void resetDesktop();
     void updateStreamTitle();
-    QString notice() const;
+    void updateHud();
+    void showNotice(const QString &title, const QString &details);
     QRect viewport() const;
     QSet<int> heldKeys,heldButtons;
     QImage pending,shown;
+    quint64 pendingQueuedUs=0,shownQueuedUs=0;
+    bool awaitingPaint=false;
+    std::atomic<int> painted{0};
     QMutex mutex;
-    QTimer refresh;
+    StreamProfile requested{};
+    int estimatedKbps=0;
+    QTimer clipboardWatch;
+    QLabel *clipboardNotice=nullptr;
+    QTimer hudTimer;
+    QLabel *hud=nullptr;
+    struct HudSample {
+        quint64 startUs=0,frameTimeUs=0;
+        quint32 videoBytes=0;
+        int decoded=0,painted=0,timedFrames=0;
+    } sample;
+    QTimer watchdog;
+    bool fastRecovery=false;
+    int recoveryDecoded=-1;
+    quint32 recoveryBytes=0;
+    QElapsedTimer lastIdrRequest;
     QToolButton *files=nullptr;
-    QElapsedTimer lastFrame,lastRecovery;
+    QWidget *noticePanel=nullptr;
+    QLabel *noticeTitle=nullptr,*noticeDetails=nullptr;
+    QElapsedTimer lastFrame;
     bool remoteLocked=false, recovering=false, stalled=false, audioAvailable=true;
     bool secureDesktop=false, seenFrame=false;
     std::thread worker;

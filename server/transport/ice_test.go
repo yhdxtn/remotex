@@ -176,14 +176,17 @@ func checkSecureChannel(ctx context.Context, t *testing.T, a, b net.Conn) {
 	if received, err := io.ReadAll(remote); err != nil || string(received) != "RTSP stream framing check" {
 		t.Fatalf("reliable stream mismatch: %q %v", received, err)
 	}
-	packet := make([]byte, 1024)
+	packet := make([]byte, 1107)
 	if _, err = rand.Read(packet); err != nil {
 		t.Fatal(err)
 	}
+	expected := bytes.Clone(packet)
 	if err = right.Conn.SendDatagram(packet); err != nil {
 		t.Fatal(err)
 	}
-	if received, err := left.Conn.ReceiveDatagram(ctx); err != nil || !bytes.Equal(received, packet) {
+	// rxlink reuses the entire buffer immediately after SendDatagram returns.
+	clear(packet)
+	if received, err := left.Conn.ReceiveDatagram(ctx); err != nil || !bytes.Equal(received, expected) {
 		t.Fatalf("unexpected media datagram: %d %v", len(received), err)
 	}
 }
@@ -207,5 +210,27 @@ func TestUnexpectedCertificateRejected(t *testing.T) {
 	}
 	if err = first.config(first.Fingerprint(), false).VerifyConnection(state); err == nil {
 		t.Fatal("unapproved peer pin accepted")
+	}
+}
+
+func TestICEPeerMatch(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3456}
+	mapped := &net.UDPAddr{IP: peer.IP.To4(), Port: peer.Port}
+	if !sameEndpoint(peer, mapped) {
+		t.Fatal("equivalent UDP endpoints did not match")
+	}
+	if allocs := testing.AllocsPerRun(1000, func() { sameEndpoint(peer, mapped) }); allocs != 0 {
+		t.Fatalf("UDP endpoint comparison allocated %v times", allocs)
+	}
+	packets := &icePackets{peer: peer}
+	for _, dst := range []net.Addr{
+		nil, (*net.UDPAddr)(nil),
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: peer.Port},
+		&net.UDPAddr{IP: peer.IP, Port: peer.Port + 1},
+		&net.UDPAddr{IP: peer.IP, Port: peer.Port, Zone: "unexpected"},
+	} {
+		if _, err := packets.WriteTo([]byte{1}, dst); err == nil {
+			t.Fatalf("accepted invalid peer %v", dst)
+		}
 	}
 }

@@ -36,6 +36,7 @@ type offer struct {
 	Description transport.Description
 	Pin         [32]byte
 	Aux         bool `json:"aux,omitempty"`
+	Probe       bool `json:"probe,omitempty"`
 }
 type api struct {
 	client          *http.Client
@@ -191,7 +192,8 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 		return err
 	}
 	progress("peer")
-	peer, err := a.exchange(handshake, offer{Description: desc, Pin: id.Fingerprint(), Aux: c.Aux}, c.Viewer)
+	local := offer{Description: desc, Pin: id.Fingerprint(), Aux: c.Aux, Probe: true}
+	peer, err := a.exchange(handshake, local, c.Viewer)
 	if err != nil {
 		return err
 	}
@@ -222,6 +224,7 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 	ctx, closeLink := context.WithCancel(ctx)
 	defer closeLink()
 	context.AfterFunc(channel.Conn.Context(), closeLink)
+	probe := startDownlinkProbe(ctx, channel.Conn, c.Viewer, local.Probe && peer.Probe)
 	if hostReady != nil {
 		if err := hostReady(ctx, pin); err != nil {
 			return err
@@ -233,10 +236,21 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 		tools = &auxiliary{input: messages, output: output}
 	}
 	return bridge(ctx, channel.Conn, c.Viewer, func() error {
-		if !c.Viewer {
+		message := map[string]any{"pin": pin, "path": path, "viewer": c.Viewer}
+		if c.Viewer {
+			kbps := 0
+			if probe != nil {
+				select {
+				case kbps = <-probe:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			message["downlink_kbps"] = kbps
+		} else {
 			go a.report(ctx, channel.Conn, ep)
 		}
-		return output.Encode(map[string]any{"pin": pin, "path": path, "viewer": c.Viewer})
+		return output.Encode(message)
 	}, progress, secureHost, tools)
 }
 

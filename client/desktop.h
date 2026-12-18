@@ -29,6 +29,7 @@ private:
     QProcess link;
     SessionTools tools;
     QPointer<Viewer> window;
+    std::shared_ptr<PendingGameStreamIdentity> identity;
     QString id;
     bool viewing=false;
     StreamQuality quality=StreamQuality::Clear;

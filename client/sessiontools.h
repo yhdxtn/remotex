@@ -25,16 +25,24 @@ public:
 private:
     friend class ToolsProbe;
     void clipboardChanged();
+    void queueClipboard(QString remoteText);
+    void syncClipboard();
     void clearOperations(const QString &reason);
     QString prepareShare();
+    bool changeShare(const QString &directory);
     void showShareSettings(QWidget *parent);
     bool controller=false,channel=false,unlocked=false,applyingClipboard=false;
     QTimer deadline;
     int serial=0,lastRequest=0,retries=0;
     QJsonObject requestBody,lastReply;
+    QFuture<QJsonObject> listing;
+    quint64 generation=0;
     Reply onReply;
     FileShare shared;
-    QString chosenFolder,clipboardMarker;
+    QString clipboardMarker, pendingText;
+    QTimer clipboardRetry;
+    quint32 clipboardSequence=0;
+    int clipboardAttempts=0;
     QPointer<QDialog> dialog;
 };
 

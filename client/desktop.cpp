@@ -56,6 +56,9 @@ void Desktop::handleLine(const QByteArray &line) {
     if (message.contains("aux")) {tools.receive(message.value("aux").toObject());return;}
     const auto stage=message.value("stage").toString();
     if (!stage.isEmpty()) {
+        // rxlink has checked the approved session before it starts gathering candidates.
+        if (viewing && stage=="gather" && !identity && !window)
+            identity=prepareGameStreamIdentity();
         static const QHash<QString,QString> phases{
             {"gather","正在准备网络地址…"},{"peer","正在交换连接信息…"},
             {"route","正在尝试直连，必要时使用中继…"},{"secure","正在建立加密通道…"},
@@ -89,7 +92,7 @@ void Desktop::handleLine(const QByteArray &line) {
         window->finished=[this,session=id](QString reason){
             QTimer::singleShot(0,this,[this,session,reason]{if(session==id)finish(reason);});
         };
-        window->begin(pin,quality);
+        window->begin(pin,quality,message.value("downlink_kbps").toInt(),std::move(identity));
     } else report(QString("%1 · 已授权共享本机桌面及键鼠，点击结束可断开").arg(mode));
 }
 void Desktop::showFiles(QWidget *parent) {
@@ -103,6 +106,7 @@ void Desktop::finish(QString reason) {
 }
 void Desktop::stop() {
     id.clear();
+    identity.reset();
     tools.stop();
     if (sharing) sharing(false);
     if (link.state()!=QProcess::NotRunning) {

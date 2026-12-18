@@ -92,8 +92,21 @@ func (p *icePackets) ReadFrom(data []byte) (int, net.Addr, error) {
 	return n, p.peer, err
 }
 func (p *icePackets) LocalAddr() net.Addr { return p.local }
+
+func sameEndpoint(a, b net.Addr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	left, leftUDP := a.(*net.UDPAddr)
+	right, rightUDP := b.(*net.UDPAddr)
+	if leftUDP && rightUDP {
+		return left != nil && right != nil && left.Port == right.Port && left.Zone == right.Zone && left.IP.Equal(right.IP)
+	}
+	return a.String() == b.String()
+}
+
 func (p *icePackets) WriteTo(data []byte, peer net.Addr) (int, error) {
-	if peer == nil || peer.String() != p.peer.String() {
+	if !sameEndpoint(peer, p.peer) {
 		return 0, errors.New("destination does not match ICE peer")
 	}
 	return p.Conn.Write(data)
