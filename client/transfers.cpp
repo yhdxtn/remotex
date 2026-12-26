@@ -14,6 +14,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
+#include "platformroute.h"
 #include <QNetworkReply>
 #include <QProgressBar>
 #include <QPointer>
@@ -58,6 +59,7 @@ private:
     QUrl taskUrl;
     const QString localDevice;
     const QByteArray key;
+    PlatformRoute platform;
     QNetworkAccessManager network;
     QListWidget files;
     QProgressBar bar;
@@ -96,7 +98,7 @@ private:
         request.setHeader(QNetworkRequest::ContentTypeHeader,hash.isEmpty()?"application/json":"application/octet-stream");
         if (!hash.isEmpty())
             request.setRawHeader("X-Chunk-SHA256",hash);
-        auto *reply = network.sendCustomRequest(request,method,body);
+        auto *reply = platform.select(request,network).sendCustomRequest(request,method,body);
         activeReply = reply;
         connect(reply,&QNetworkReply::finished,this,[this,reply,done=std::move(done)]{
             const auto code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();

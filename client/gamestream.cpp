@@ -2,6 +2,7 @@
 // GPL-3.0. RemoteX uses ephemeral client keys and a fixed loopback bridge.
 #include "gamestream.h"
 #include <QDeadlineTimer>
+#include <QElapsedTimer>
 #include <QThreadPool>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -197,13 +198,18 @@ std::shared_ptr<PendingGameStreamIdentity> prepareGameStreamIdentity() {
 }
 
 Launch launchDesktop(const QByteArray &pin, StreamProfile profile, std::shared_ptr<PendingGameStreamIdentity> pending) {
+    QElapsedTimer step;
+    step.start();
+    Launch launch{};
     Client client(pending);
     client.pair(pin);
+    launch.pairingMs=int(step.restart());
     // Some Sunshine builds serve these pinned HTTPS requests serially.
     // A second outstanding handshake can starve /serverinfo until timeout.
     auto info=client.checked(client.get("/serverinfo"));
+    launch.infoMs=int(step.restart());
     auto app=desktopId(client.checked(client.get("/applist")));
-    Launch launch{};
+    launch.listMs=int(step.restart());
     launch.version=field(info,"appversion");
     launch.gfe=field(info,"GfeVersion");
     launch.codecs=field(info,"ServerCodecModeSupport").toInt();
@@ -237,6 +243,7 @@ Launch launchDesktop(const QByteArray &pin, StreamProfile profile, std::shared_p
         "&rikeyid="+QByteArray::number(keyId)+"&localAudioPlayMode=1&surroundAudioInfo="+
         QByteArray::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(cfg.audioConfiguration))+
         "&remoteControllersBitmap=0&gcmap=0&gcpersist=0"+LiGetLaunchUrlQueryParameters()));
+    launch.launchMs=int(step.elapsed());
     launch.url=field(result,"sessionUrl0");
     require(launch.url.startsWith("rtspenc://") && launch.url.endsWith(":48010"),"encrypted RTSP required");
     launch.url.replace("127.0.0.1","127.0.0.2");

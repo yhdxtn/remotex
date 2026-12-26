@@ -111,7 +111,9 @@ void Desktop::handleLine(const QByteArray &line) {
         window->finished=[this,session=id](QString reason){
             QTimer::singleShot(0,this,[this,session,reason]{if(session==id)finish(reason);});
         };
-        window->begin(pin,quality,message.value("downlink_kbps").toInt(),std::move(identity),
+        const auto kbps=message.value("downlink_kbps").toInt();
+        const bool noSample=message.value("probe_incomplete").toBool();
+        window->begin(pin,quality,noSample ? -1 : kbps,std::move(identity),
                       message.value("host_width").toInt(),message.value("host_height").toInt(),
                       message.value("host_hz").toInt());
     } else report(QString("%1 · 已授权共享本机桌面及键鼠，点击结束可断开").arg(mode));

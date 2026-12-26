@@ -39,6 +39,9 @@ func hostPaths(secureHost bool) (string, string, string, error) {
 install_steam_audio_drivers = disabled
 gamepad_driver = none
 native_pen_touch = disabled
+nvenc_preset = 3
+nvenc_spatial_aq = enabled
+minimum_fps_target = 8
 `
 	return base, filepath.Join(filepath.Dir(self), "sunshine", "sunshine.exe"), options, nil
 }

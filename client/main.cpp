@@ -1,6 +1,7 @@
 #include "credentials.h"
 #include "transfers.h"
 #include "desktop.h"
+#include "platformroute.h"
 #include <QRegularExpression>
 #include "workspace.h"
 #include <QButtonGroup>
@@ -127,6 +128,7 @@ private:
     QString waiting,ticket;
     QString connectionPhase;
     bool accepting=false;
+    PlatformRoute apiRoute,changeRoute;
     QNetworkAccessManager network;
     // A six-second change wait must not delay interactive approval or login.
     QNetworkAccessManager changeNetwork;
@@ -401,14 +403,14 @@ private:
         quality=new QButtonGroup(this);
         auto *qualityRow=new QHBoxLayout;
         qualityRow->setSpacing(5);
-        const QStringList profiles={"清晰 2K","流畅 720p","电竞 120 帧"};
+        const QStringList profiles={"清晰 2K","流畅 60 帧","电竞 120 帧"};
         for (int id=0;id<profiles.size();++id) {
             auto *option=new QPushButton(profiles.at(id));
             option->setObjectName("quality");
             option->setCheckable(true);
             option->setCursor(Qt::PointingHandCursor);
             const auto profile=preferredProfile(static_cast<StreamQuality>(id));
-            option->setToolTip(QString("%1 × %2 · 最高 %3 FPS · %4 Mbps\n按屏幕比例、刷新率和带宽调整\nF7 游戏鼠标   F8 性能   F11 全屏")
+            option->setToolTip(QString("%1 × %2 · 最高 %3 FPS · %4 Mbps\n按两端屏幕比例、刷新率和可用带宽调整\nF7 游戏鼠标   F8 性能   F11 全屏")
                 .arg(profile.width).arg(profile.height).arg(profile.fps).arg(profile.bitrateKbps/1000));
             quality->addButton(option,id);
             qualityRow->addWidget(option,1);
@@ -762,7 +764,7 @@ private:
             req.setRawHeader("Authorization", "Bearer " + credential);
         if(path=="/connections" && method=="POST")
             req.setRawHeader("X-RemoteX-Access",access);
-        auto &manager=path=="/devices/self/changes" ? changeNetwork : network;
+        auto &manager=path=="/devices/self/changes" ? changeRoute.select(req,changeNetwork) : apiRoute.select(req,network);
         auto *reply = manager.sendCustomRequest(req, method, QJsonDocument(body).toJson(QJsonDocument::Compact));
         const int current = generation;
         QTimer::singleShot(12000, reply, [reply] {

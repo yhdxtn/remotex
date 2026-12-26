@@ -32,6 +32,7 @@ public:
     std::function<void(QSize)> firstFrame;
     std::atomic<int> frames{0}, samples{0}, peak{0}, queued{0}, played{0};
     std::atomic<int> converted{0};
+    std::atomic<int> pairingMs{}, infoMs{}, listMs{}, launchMs{}, rtspMs{};
     int refreshed=0;
     quint64 drawingUs=0;
     std::atomic<bool> connected{false};
@@ -57,6 +58,15 @@ private:
     void releaseInput();
     void setGameMouse(bool enable);
     void gameMouseUnavailable();
+    void syncPointer();
+    void releasePointer();
+    void moveAbsolute(QPointF position,bool pan=false);
+    void toggleActualPixels();
+    bool overVideo(QPointF position,const QRect &video) const;
+    QRect videoPixels() const;
+    bool actualPixels=false;
+    QPoint panOrigin;
+    QTimer panTimer;
     bool gameMouse=false;
     QPoint previousCursor;
     bool inputReady() const;
@@ -70,7 +80,7 @@ private:
     QRectF viewport() const;
     QSet<int> heldKeys,heldButtons;
     QImage pending,shown;
-    quint64 pendingQueuedUs=0,shownQueuedUs=0;
+    quint64 pendingQueuedUs=0,shownQueuedUs=0,desktopChangedUs=0;
     bool awaitingPaint=false;
     std::atomic<int> painted{0};
     QMutex mutex;
@@ -88,7 +98,6 @@ private:
         int decoded=0,painted=0,timedFrames=0;
     } sample;
     QTimer watchdog;
-    bool fastRecovery=false;
     int recoveryDecoded=-1;
     quint32 recoveryBytes=0;
     QElapsedTimer lastIdrRequest;

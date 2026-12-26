@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(RemoteX VERSION 0.4.6 LANGUAGES C CXX)
+project(RemoteX VERSION 0.4.7 LANGUAGES C CXX)
 if(WIN32)
   set(PLATFORM_SOURCES credentials.cpp textclipboard.cpp)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -20,8 +20,18 @@ set(ENTRY main.cpp)
 if(RX_WINDOWS_PROBE OR RX_LINUX_VIEWER_PROBE)
   set(ENTRY ../tests/windows/probe.cpp)
 endif()
-qt_add_executable(RemoteX WIN32 ${ENTRY} ${PLATFORM_SOURCES} transfers.cpp gamestream.cpp viewer.cpp desktop.cpp
+set(RX_SOURCES ${ENTRY} ${PLATFORM_SOURCES} transfers.cpp gamestream.cpp viewer.cpp desktop.cpp
   sessiontools.cpp fileshare.cpp filebrowser.cpp workspace.cpp)
+qt_add_executable(RemoteX WIN32 ${RX_SOURCES})
+# Localized MSVC /showIncludes prefixes can be lost when Ninja and cl use
+# different code pages. Do not link objects built with mismatched class layouts.
+if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+  file(GLOB RX_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
+  if(RX_WINDOWS_PROBE)
+    list(APPEND RX_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
+  endif()
+  set_property(SOURCE ${RX_SOURCES} APPEND PROPERTY OBJECT_DEPENDS "${RX_HEADERS}")
+endif()
 qt_add_resources(RemoteX "illustrations" PREFIX "/" FILES assets/panda.png)
 target_compile_definitions(RemoteX PRIVATE RX_VERSION="${PROJECT_VERSION}")
 if(RX_PORTABLE)

@@ -19,7 +19,11 @@
 #include <QCoreApplication>
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
+#include <system_error>
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
 #if __has_include(<opus/opus_multistream.h>)
@@ -45,13 +49,137 @@ SwsContext *converter=nullptr;
 int matrix=0;
 bool fullRange=false;
 std::atomic<bool> chroma444{false};
-// The decoder, the one-frame mailbox and the GUI can each own an image.
+// The converter, the one-frame mailbox and the GUI can each own an image.
 std::array<QImage,3> videoBuffers;
 OpusMSDecoder *audio=nullptr;
 SDL_AudioDeviceID output=0;
 Uint32 audioQueueLimit=0;
 
+int convertFrame(AVFrame *picture,int colorspace,quint64 queuedUs) {
+    const auto w=picture->width,h=picture->height;
+    const auto previous=converter;
+    converter=sws_getCachedContext(converter,w,h,AVPixelFormat(picture->format),w,h,
+                                   AV_PIX_FMT_BGRA,SWS_BILINEAR,nullptr,nullptr,nullptr);
+    if (!converter) return DR_NEED_IDR;
+    // libswscale defaults to BT.601. Prefer the actual H.264 VUI, falling
+    // back to the negotiated colour space when the encoder omits it.
+    const bool bt709=picture->colorspace==AVCOL_SPC_BT709 ||
+        (picture->colorspace==AVCOL_SPC_UNSPECIFIED && colorspace==COLORSPACE_REC_709);
+    const int colorMatrix=bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    const bool full=picture->color_range==AVCOL_RANGE_JPEG;
+    if (converter!=previous || matrix!=colorMatrix || fullRange!=full) {
+        const int *coefficients=sws_getCoefficients(colorMatrix);
+        if (sws_setColorspaceDetails(converter,coefficients,full,coefficients,1,0,1<<16,1<<16)<0)
+            return DR_NEED_IDR;
+        matrix=colorMatrix;
+        fullRange=full;
+    }
+    chroma444.store(picture->format==AV_PIX_FMT_YUV444P || picture->format==AV_PIX_FMT_YUVJ444P,
+                    std::memory_order_relaxed);
+    // currentFrame() can still have external readers. Never write to a shared buffer.
+    const auto available=std::find_if(videoBuffers.begin(),videoBuffers.end(),[](const QImage &buffer){
+        return buffer.isNull() || buffer.isDetached();
+    });
+    auto &image=available==videoBuffers.end()?videoBuffers.front():*available;
+    if (image.size()!=QSize(w,h) || !image.isDetached()) image=QImage(w,h,QImage::Format_RGB32);
+    if (image.isNull()) return DR_NEED_IDR;
+    uint8_t *planes[4]={image.bits()};
+    int strides[4]={int(image.bytesPerLine())};
+    if (sws_scale(converter,picture->data,picture->linesize,0,h,planes,strides)!=h) return DR_NEED_IDR;
+    active->present(image,queuedUs);
+    return DR_OK;
+}
+
+// Common C calls submitDecodeUnit serially on VideoDec. Do not hold that
+// thread in sws_scale at high frame rates. Keep one replaceable YUV frame
+// and one in conversion, transferring references rather than copying planes.
+class ConversionWorker {
+public:
+    void start() {
+        waiting=av_frame_alloc();
+        current=av_frame_alloc();
+        closing=ready=false;
+        failed=false;
+        if (!waiting || !current) return; // The inline path remains available.
+        try {
+            thread=std::thread(&ConversionWorker::run,this);
+            paceHz=0;
+        } catch (const std::system_error &) {
+            // Thread creation is optional on resource-constrained machines.
+        }
+    }
+    void stop() {
+        // Moonlight calls cleanup after joining VideoDec. Join our last
+        // consumer before releasing swscale and the shared image pool.
+        if (thread.joinable()) {
+            {
+                std::lock_guard lock(mutex);
+                closing=true;
+            }
+            wake.notify_one();
+            thread.join();
+        }
+        paceHz=-1;
+        av_frame_free(&waiting);
+        av_frame_free(&current);
+    }
+    int submit(AVFrame *picture,int colorspace,quint64 queuedUs) {
+        if (!thread.joinable()) return convertFrame(picture,colorspace,queuedUs);
+        if (failed.exchange(false)) return DR_NEED_IDR;
+        bool notify;
+        {
+            std::lock_guard lock(mutex);
+            notify=!ready;
+            if (ready) av_frame_unref(waiting);
+            av_frame_move_ref(waiting,picture);
+            waitingColor=colorspace;
+            waitingUs=queuedUs;
+            ready=true;
+        }
+        if (notify) wake.notify_one();
+        return DR_OK;
+    }
+    // Negative means inline conversion, zero means no local rate limit.
+    std::atomic<int> paceHz{-1};
+private:
+    void run() {
+        using Clock=std::chrono::steady_clock;
+        auto due=Clock::now();
+        for (;;) {
+            std::unique_lock lock(mutex);
+            wake.wait(lock,[this]{return closing || ready;});
+            if (closing) return;
+            // When the display or GUI limits presentation, wait *before*
+            // picking the newest picture. No RGB work on superseded frames.
+            const int hz=paceHz.load(std::memory_order_relaxed);
+            if (hz>0) {
+                if (wake.wait_until(lock,due,[this]{return closing;})) return;
+                const auto period=std::chrono::microseconds(1'000'000/hz);
+                const auto now=Clock::now();
+                due=(now-due<period ? due : now)+period;
+            } else due=Clock::now();
+            std::swap(current,waiting);
+            const auto color=waitingColor;
+            const auto queuedUs=waitingUs;
+            ready=false;
+            lock.unlock();
+            if (convertFrame(current,color,queuedUs)!=DR_OK) failed=true;
+            av_frame_unref(current);
+        }
+    }
+    AVFrame *waiting=nullptr,*current=nullptr;
+    int waitingColor=0;
+    quint64 waitingUs=0;
+    bool ready=false,closing=false;
+    std::atomic<bool> failed{false};
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread thread;
+};
+ConversionWorker conversion;
+
 void clearVideo() {
+    conversion.stop();
     avcodec_free_context(&decoder);
     av_frame_free(&frame);
     av_packet_free(&packet);
@@ -61,7 +189,7 @@ void clearVideo() {
     matrix=0;
     videoBuffers={};
 }
-int initVideo(int format,int,int,int fps,void*,int slices) {
+int initVideo(int format,int width,int height,int fps,void*,int slices) {
     frameIntervalUs=1'000'000/std::max(1,fps);
     if (format!=VIDEO_FORMAT_H264 && format!=VIDEO_FORMAT_H264_HIGH8_444) return -1;
     auto *codec=avcodec_find_decoder(AV_CODEC_ID_H264);
@@ -71,8 +199,11 @@ int initVideo(int format,int,int,int fps,void*,int slices) {
     if (!decoder || !codec || !frame || !packet) {clearVideo();return -1;}
     decoder->thread_count=slices;
     decoder->thread_type=FF_THREAD_SLICE;
+    decoder->width=width;
+    decoder->height=height;
     decoder->flags|=AV_CODEC_FLAG_LOW_DELAY;
     if (avcodec_open2(decoder,codec,nullptr)<0) {clearVideo();return -1;}
+    if (fps>=60 && QThread::idealThreadCount()>=4) conversion.start();
     return 0;
 }
 int decode(PDECODE_UNIT unit) {
@@ -91,45 +222,14 @@ int decode(PDECODE_UNIT unit) {
     if (pos!=packet->size || avcodec_send_packet(decoder,packet)<0) return DR_NEED_IDR;
     int result;
     while ((result=avcodec_receive_frame(decoder,frame))==0) {
+        active->frames.fetch_add(1,std::memory_order_relaxed);
         // Decode every H.264 reference. When newer units are already waiting, skip
         // the expensive RGB pass for stale pictures, but avoid starving the GUI.
         const auto now=LiGetMicroseconds();
-        if (unit->frameType!=FRAME_TYPE_IDR && lastConversionUs && now-lastConversionUs<frameIntervalUs && LiGetPendingVideoFrames()>0) {
-            active->frames.fetch_add(1,std::memory_order_relaxed);
+        if (unit->frameType!=FRAME_TYPE_IDR && lastConversionUs && now-lastConversionUs<frameIntervalUs && LiGetPendingVideoFrames()>0)
             continue;
-        }
         lastConversionUs=now;
-        const auto w=frame->width,h=frame->height;
-        const auto previous=converter;
-        converter=sws_getCachedContext(converter,w,h,AVPixelFormat(frame->format),w,h,
-                                       AV_PIX_FMT_BGRA,SWS_BILINEAR,nullptr,nullptr,nullptr);
-        if (!converter) return DR_NEED_IDR;
-        // libswscale defaults to BT.601. Prefer the actual H.264 VUI, falling
-        // back to the negotiated colour space when the encoder omits it.
-        const bool bt709=frame->colorspace==AVCOL_SPC_BT709 ||
-            (frame->colorspace==AVCOL_SPC_UNSPECIFIED && unit->colorspace==COLORSPACE_REC_709);
-        const int colorMatrix=bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601;
-        const bool full=frame->color_range==AVCOL_RANGE_JPEG;
-        if (converter!=previous || matrix!=colorMatrix || fullRange!=full) {
-            const int *coefficients=sws_getCoefficients(colorMatrix);
-            if (sws_setColorspaceDetails(converter,coefficients,full,coefficients,1,0,1<<16,1<<16)<0)
-                return DR_NEED_IDR;
-            matrix=colorMatrix;
-            fullRange=full;
-        }
-        chroma444.store(frame->format==AV_PIX_FMT_YUV444P || frame->format==AV_PIX_FMT_YUVJ444P,
-                        std::memory_order_relaxed);
-        // currentFrame() can still have external readers. Never write to a shared buffer.
-        const auto available=std::find_if(videoBuffers.begin(),videoBuffers.end(),[](const QImage &buffer){
-            return buffer.isNull() || buffer.isDetached();
-        });
-        auto &image=available==videoBuffers.end()?videoBuffers.front():*available;
-        if (image.size()!=QSize(w,h) || !image.isDetached()) image=QImage(w,h,QImage::Format_RGB32);
-        if (image.isNull()) return DR_NEED_IDR;
-        uint8_t *planes[4]={image.bits()};
-        int strides[4]={int(image.bytesPerLine())};
-        if (sws_scale(converter,frame->data,frame->linesize,0,h,planes,strides)!=h) return DR_NEED_IDR;
-        active->present(image,unit->enqueueTimeUs);
+        if (conversion.submit(frame,unit->colorspace,unit->enqueueTimeUs)!=DR_OK) return DR_NEED_IDR;
     }
     return result==AVERROR(EAGAIN)?DR_OK:DR_NEED_IDR;
 }
@@ -246,12 +346,18 @@ Viewer::Viewer(QWidget *owner):QWidget(owner,Qt::Window) {
     frameTimer.setSingleShot(true);
     frameTimer.setTimerType(Qt::PreciseTimer);
     connect(&frameTimer,&QTimer::timeout,this,&Viewer::refreshFrame);
+    panTimer.setInterval(16);
+    panTimer.setTimerType(Qt::PreciseTimer);
+    connect(&panTimer,&QTimer::timeout,this,[this]{
+        moveAbsolute(mapFromGlobal(QCursor::pos()),true);
+    });
     watchdog.setSingleShot(true);
     connect(&watchdog,&QTimer::timeout,this,&Viewer::checkStream);
 }
 void Viewer::showTools(bool enabled) {
     files->setVisible(enabled);
     if (!enabled) clipboardNotice->hide();
+    syncPointer();
 }
 void Viewer::showClipboardNotice(const QString &message) {
     clipboardNotice->setText(message);
@@ -262,7 +368,6 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
                    int hostWidth,int hostHeight,int hostHz) {
     if (active) return;
     active=this;
-    fastRecovery=quality==StreamQuality::Competitive;
     estimatedKbps=downlinkKbps;
     auto *display=parentWidget() ? parentWidget()->screen() : screen();
     const auto ratio=display->devicePixelRatio();
@@ -281,6 +386,10 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
     worker=std::thread([this,pin,quality,profile=requested,identity=std::move(identity)]() mutable {
         try {
             auto launch=launchDesktop(pin,profile,std::move(identity));
+            pairingMs=launch.pairingMs;
+            infoMs=launch.infoMs;
+            listMs=launch.listMs;
+            launchMs=launch.launchMs;
             if (stopping) return;
             QMetaObject::invokeMethod(this,[this]{
                 if (!seenFrame && !remoteLocked && !recovering && !stopping)
@@ -309,7 +418,10 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
             CONNECTION_LISTENER_CALLBACKS callbacks{};
             callbacks.connectionTerminated=terminated;
             starting=true;
+            QElapsedTimer timer;
+            timer.start();
             int result=LiStartConnection(&server,&launch.stream,&callbacks,&video,&sound,this,slices,this,audioQueueMs);
+            rtspMs=int(timer.elapsed());
             starting=false;
             if (result) throw std::runtime_error("GameStream "+std::to_string(result));
             connected=true;
@@ -317,11 +429,14 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
                 if (stopping) return;
                 audioAvailable=audible;
                 performanceTimer.start();
-                if (!shown.isNull()) updateStreamTitle();
+                if (!shown.isNull()) {
+                    updateStreamTitle();
+                    syncPointer();
+                }
                 if (recovering && !watchdog.isActive()) checkStream();
                 else if (!remoteLocked && !watchdog.isActive()) {
                     if (!lastFrame.isValid()) lastFrame.start();
-                    watchdog.start(fastRecovery?250:3000);
+                    watchdog.start(250);
                 }
             });
         } catch (const std::exception &e) {
@@ -345,13 +460,15 @@ void Viewer::stop() {
 }
 void Viewer::present(QImage image,quint64 queuedAtUs) {
     if (stopping || image.isNull()) return;
-    frames.fetch_add(1,std::memory_order_relaxed);
     converted.fetch_add(1,std::memory_order_relaxed);
     // Wake the GUI only on the empty-to-full transition. If it is busy, replace
     // the waiting image instead of adding stale frames or events to its queue.
     bool notify;
     {
         QMutexLocker lock(&mutex);
+        // A conversion started before a secure desktop transition must
+        // never repopulate the new desktop after resetDesktop cleared it.
+        if (queuedAtUs && queuedAtUs<=desktopChangedUs) return;
         notify=pending.isNull();
         pending.swap(image);
         pendingQueuedUs=queuedAtUs;
@@ -379,6 +496,7 @@ void Viewer::resetDesktop() {
     sample={};
     {
         QMutexLocker lock(&mutex);
+        desktopChangedUs=LiGetMicroseconds();
         pending=QImage();
     }
     shown=QImage();
@@ -404,7 +522,8 @@ void Viewer::updateStreamTitle() {
         title+=QString(" · %1 × %2").arg(shown.width()).arg(shown.height());
         if (!audioAvailable) title+=" · 音频输出不可用";
         if (!secureDesktop) title+=gameMouse?" · F7 释放鼠标":" · F7 游戏鼠标";
-        setWindowTitle(title+" · F8 性能 · F11 全屏");
+        title+=actualPixels?" · F8 性能 · F9 适应窗口":" · F8 性能 · F9 原始像素";
+        setWindowTitle(title+" · F11 全屏");
     }
 }
 
@@ -412,6 +531,7 @@ void Viewer::samplePerformance() {
     if (!connected || stopping || remoteLocked) return;
     const int limit=refreshLimit(requested.fps,qRound(screen()->refreshRate()));
     presentation.observe(limit,repaintCount,repaintUs);
+    if (conversion.paceHz>=0) conversion.paceHz=presentation.fps()<requested.fps?presentation.fps():0;
     repaintCount=0;
     repaintUs=0;
     if (!hud->isHidden()) updateHud();
@@ -450,7 +570,7 @@ void Viewer::refreshFrame() {
     // replaces the mailbox contents, so even a final static frame is presented.
     const auto now=LiGetMicroseconds();
     const int fps=presentation.fps();
-    const bool paced=fps>0 && fps<requested.fps && !recovering && !stalled;
+    const bool paced=conversion.paceHz<0 && fps>0 && fps<requested.fps && !recovering && !stalled;
     if (paced && now<nextPaintUs) {
         frameTimer.start(int((nextPaintUs-now+999)/1000));
         return;
@@ -475,16 +595,17 @@ void Viewer::refreshFrame() {
     if (changed) {
         noticePanel->hide();
         updateStreamTitle();
+        syncPointer();
     }
     if (changed || recoveryDecoded!=-1) {
         recoveryDecoded=-1;
-        watchdog.start(fastRecovery?250:3000);
+        watchdog.start(250);
     }
     if (!seenFrame) {
         seenFrame=true;
         if (firstFrame) firstFrame(shown.size());
     }
-    const auto dirty=changed?rect():viewport().toAlignedRect();
+    const auto dirty=changed?rect():viewport().toAlignedRect().intersected(rect());
     // refreshFrame already runs on the GUI thread and coalesces queued frames.
     // Deliver the current frame before a second round of low-priority updates.
     if (isActiveWindow() && !isMinimized()) {
@@ -503,36 +624,30 @@ void Viewer::checkStream() {
         stalled=true;
         showNotice("正在恢复画面","画面暂时中断，正在重试…");
     }
-    // Moonlight already requests IDRs after loss. Only supplement it if RTP
-    // keeps arriving while the decoder makes no progress across two samples.
-    int nextCheck=idle<3000?3000-int(idle):5000;
-    bool request=idle>=3000;
-    if (fastRecovery && lastFrame.isValid()) {
-        if (idle<250) {
-            watchdog.start(250);
-            return;
-        }
-        RTP_VIDEO_STATS video{};
-        LiGetRTPVideoStats(&video);
-        const int decoded=frames.load(std::memory_order_relaxed);
-        const bool baseline=recoveryDecoded!=decoded;
-        const bool receiving=video.byteCountReceived!=recoveryBytes;
-        recoveryDecoded=decoded;
-        recoveryBytes=video.byteCountReceived;
-        if (baseline || receiving) {
-            nextCheck=250;
-            request=!baseline && idle>=500;
-        }
-    } else if (fastRecovery && recovering) {
-        // A desktop switch needs an immediate keyframe, even before new RTP.
-        lastFrame.start();
-        nextCheck=250;
+    // Built-in Moonlight loss recovery runs first. Check the video path, not
+    // just the paint clock, before requesting another complete reference.
+    if (idle<250) {
+        watchdog.start(250);
+        return;
     }
-    if (request && (!lastIdrRequest.isValid() || lastIdrRequest.elapsed()>=1000)) {
+    RTP_VIDEO_STATS video{};
+    LiGetRTPVideoStats(&video);
+    const int decoded=frames.load(std::memory_order_relaxed);
+    const bool baseline=recoveryDecoded<0;
+    const bool incoming=video.byteCountReceived!=recoveryBytes;
+    const bool advancing=!baseline && decoded!=recoveryDecoded;
+    recoveryDecoded=decoded;
+    recoveryBytes=video.byteCountReceived;
+    const bool desktopSwitch=recovering && !lastFrame.isValid();
+    if (desktopSwitch) lastFrame.start();
+    const bool missingReference=(!baseline && incoming && idle>=500);
+    const bool silent=idle>=1000 && !incoming;
+    if (!advancing && (desktopSwitch || missingReference || silent) &&
+        (!lastIdrRequest.isValid() || lastIdrRequest.elapsed()>=1500)) {
         LiRequestIdrFrame();
         lastIdrRequest.start();
     }
-    watchdog.start(nextCheck);
+    watchdog.start(idle>=3000 ? 500 : 250);
 }
 
 bool Viewer::inputReady() const {
@@ -545,17 +660,30 @@ void Viewer::showNotice(const QString &title, const QString &details) {
     noticePanel->show();
     update();
 }
-QRectF Viewer::viewport() const {
-    // Fit and centre on physical pixel boundaries. At fractional DPI an
-    // integer logical target could resample a native-size frame by 1–2 px.
+// Painting, hit testing and Moonlight's absolute coordinates all use this
+// one integer physical rectangle, including a negative origin when panned.
+QRect Viewer::videoPixels() const {
+    if (shown.isNull()) return {};
     const auto ratio=devicePixelRatioF();
     const auto pixels=size()*ratio;
-    auto target=shown.size().scaled(pixels,Qt::KeepAspectRatio);
-    const auto excess=target-shown.size();
-    if (excess.width()>=0 && excess.height()>=0 && std::min(excess.width(),excess.height())<ratio)
-        target=shown.size();
-    const QPoint offset((pixels.width()-target.width())/2,(pixels.height()-target.height())/2);
-    return QRectF(QPointF(offset)/ratio,QSizeF(target)/ratio);
+    auto target=shown.size();
+    if (!actualPixels) {
+        // Rounding the initial widget size up to logical pixels must not
+        // accidentally rescale the stream by a pixel at fractional DPI.
+        const auto extra=pixels-target;
+        if (extra.width()<0 || extra.height()<0 || std::min(extra.width(),extra.height())>=ratio)
+            target.scale(pixels,Qt::KeepAspectRatio);
+    }
+    const auto offset=[](int spare,int scroll) {
+        return spare<0 ? -qBound(0,scroll,-spare) : spare/2;
+    };
+    return {QPoint(offset(pixels.width()-target.width(),panOrigin.x()),
+                   offset(pixels.height()-target.height(),panOrigin.y())),target};
+}
+QRectF Viewer::viewport() const {
+    const auto video=videoPixels();
+    const auto ratio=devicePixelRatioF();
+    return QRectF(QPointF(video.topLeft())/ratio,QSizeF(video.size())/ratio);
 }
 void Viewer::paintEvent(QPaintEvent *event) {
     const auto paintStarted=LiGetMicroseconds();
@@ -564,10 +692,26 @@ void Viewer::paintEvent(QPaintEvent *event) {
         painter.fillRect(event->rect(),QColor("#F3F4FE"));
         return;
     }
-    const auto target=viewport();
-    if (!target.contains(event->rect())) painter.fillRect(event->rect(),Qt::black);
-    if ((target.size()*devicePixelRatioF()).toSize()!=shown.size()) painter.setRenderHint(QPainter::SmoothPixmapTransform);
-    painter.drawImage(target,shown);
+    const auto video=videoPixels();
+    const auto ratio=devicePixelRatioF();
+    const QRectF target(QPointF(video.topLeft())/ratio,QSizeF(video.size())/ratio);
+    if (!target.contains(event->rect())) {
+        // At fractional DPI the aligned dirty rectangle can overhang the
+        // picture by a fraction of a pixel. Clear just the letterbox strips,
+        // not another full 8 MiB surface on every 1080p frame.
+        const auto inner=target.adjusted(1,1,-1,-1).toAlignedRect();
+        const auto bars=event->region().subtracted(QRegion(inner));
+        for (const auto &bar:bars) painter.fillRect(bar,Qt::black);
+    }
+    painter.save();
+    painter.scale(1.0/ratio,1.0/ratio);
+    if (video.size()==shown.size()) {
+        painter.drawImage(video.topLeft(),shown);
+    } else {
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(video,shown);
+    }
+    painter.restore();
     // Exposes, resizes and overlay updates can repaint the same image repeatedly.
     if (awaitingPaint && event->region().intersects(target.toAlignedRect())) {
         awaitingPaint=false;
@@ -651,6 +795,7 @@ void Viewer::setGameMouse(bool enable) {
         }
         QCursor::setPos(mapToGlobal(rect().center()));
 #endif
+        panTimer.stop();
         gameMouse=true;
         setCursor(Qt::BlankCursor);
         QToolTip::showText(mapToGlobal(QPoint(24,48)),"游戏鼠标已开启，按 F7 释放",this,{},1500);
@@ -766,6 +911,7 @@ int windowsKey(const QKeyEvent &event) {
 
 void Viewer::releaseInput() {
     setGameMouse(false);
+    releasePointer();
     if (connected) {
         for (int vk:heldKeys) LiSendKeyboardEvent(vk,KEY_ACTION_UP,0);
         for (int b:heldButtons) LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE,b);
@@ -783,13 +929,33 @@ bool Viewer::event(QEvent *event) {
             return true;
         }
     }
-    return QWidget::event(event);
+    const bool handled=QWidget::event(event);
+    switch (event->type()) {
+    case QEvent::Leave:
+        if (!gameMouse) releasePointer();
+        break;
+    case QEvent::WindowDeactivate:
+        releaseInput();
+        break;
+    case QEvent::Enter:
+    case QEvent::FocusIn:
+    case QEvent::WindowActivate:
+    case QEvent::Resize:
+    case QEvent::DevicePixelRatioChange:
+        syncPointer();
+        break;
+    default: break;
+    }
+    return handled;
 }
 void Viewer::key(QKeyEvent *e,bool down) {
     if (e->isAutoRepeat()) return;
     if (e->key()==Qt::Key_F7) {
         if (down) {
-            if (gameMouse) releaseInput();
+            if (gameMouse) {
+                releaseInput();
+                syncPointer();
+            }
             else setGameMouse(true);
         }
         return;
@@ -803,6 +969,10 @@ void Viewer::key(QKeyEvent *e,bool down) {
             updateHud();
             hud->show();
         }
+        return;
+    }
+    if (e->key()==Qt::Key_F9) {
+        if (down && inputReady()) toggleActualPixels();
         return;
     }
     if (e->key()==Qt::Key_F11) {
@@ -828,6 +998,89 @@ void Viewer::key(QKeyEvent *e,bool down) {
 }
 void Viewer::keyPressEvent(QKeyEvent *e){key(e,true);}
 void Viewer::keyReleaseEvent(QKeyEvent *e){key(e,false);}
+
+bool Viewer::overVideo(QPointF pos,const QRect &video) const {
+    return pos.x()>=0 && pos.x()<width() && pos.y()>=0 && pos.y()<height() &&
+           video.contains((pos*devicePixelRatioF()).toPoint()) &&
+           (!files->isVisible() || !QRectF(files->geometry()).contains(pos));
+}
+void Viewer::toggleActualPixels() {
+    panTimer.stop();
+    if (!actualPixels) {
+        // Preserve the point under the pointer when changing magnification.
+        const auto video=videoPixels();
+        const auto pos=mapFromGlobal(QCursor::pos());
+        const auto anchor=!gameMouse && overVideo(pos,video) ? (pos*devicePixelRatioF()) : video.center();
+        const auto relative=anchor-video.topLeft();
+        panOrigin=QPoint(qRound(relative.x()*double(shown.width())/std::max(1,video.width())),
+                         qRound(relative.y()*double(shown.height())/std::max(1,video.height())))-anchor;
+    }
+    actualPixels=!actualPixels;
+    updateStreamTitle();
+    update();
+    if (!gameMouse) syncPointer();
+    const auto video=videoPixels().size(),area=size()*devicePixelRatioF();
+    const bool cropped=video.width()>area.width() || video.height()>area.height();
+    QToolTip::showText(mapToGlobal(QPoint(24,48)),!actualPixels?"适应窗口":
+                       cropped?"原始像素 1:1，移动鼠标到边缘平移":"原始像素 1:1",this,{},1500);
+}
+void Viewer::releasePointer() {
+    panTimer.stop();
+    if (testAttribute(Qt::WA_SetCursor)) unsetCursor();
+}
+void Viewer::syncPointer() {
+    if (gameMouse) return;
+    if (!inputReady() || !underMouse() || !isActiveWindow() || !hasFocus() || isMinimized()) {
+        releasePointer();
+        return;
+    }
+    moveAbsolute(mapFromGlobal(QCursor::pos()));
+}
+void Viewer::moveAbsolute(QPointF pos,bool pan) {
+    if (gameMouse) return;
+    const bool focused=isActiveWindow() && hasFocus() && !isMinimized();
+    if (!inputReady() || (pan && (!focused || !underMouse()))) {
+        releasePointer();
+        return;
+    }
+    auto video=videoPixels();
+    const bool inside=overVideo(pos,video);
+    const bool wasHidden=testAttribute(Qt::WA_SetCursor);
+    // Sunshine draws the host cursor into the video. Like Moonlight Qt, hide
+    // only the duplicate inside the video, without a process-wide override.
+    if (!inside || !focused) releasePointer();
+    else if (!secureDesktop) {
+        if (!wasHidden) setCursor(Qt::BlankCursor);
+    } else if (wasHidden) unsetCursor();
+    const auto ratio=devicePixelRatioF();
+    const auto pointer=(pos*ratio).toPoint();
+    // Clamp once on leaving the picture and continue dragging until release.
+    // A toolbar above the picture must not steer the remote mouse.
+    const bool leaving=wasHidden && !video.contains(pointer);
+    if ((!inside && !leaving && heldButtons.isEmpty()) || video.width()<2 || video.height()<2) return;
+    if (actualPixels && focused && inside) {
+        const QSize area=size()*ratio;
+        // Keep the cropped image still except near an edge. Timer ticks also
+        // move the host pointer, so a drag stays aligned while scrolling.
+        const auto step=[](int p,int view,int image,int origin) {
+            const int edge=std::min(24,view/4);
+            const int delta=std::min(0,p-edge)+std::max(0,p+edge+1-view);
+            return qBound(0,-origin+delta,std::max(0,image-view));
+        };
+        const QPoint next(step(pointer.x(),area.width(),video.width(),video.x()),
+                          step(pointer.y(),area.height(),video.height(),video.y()));
+        const QPoint current(std::max(0,-video.x()),std::max(0,-video.y()));
+        if (next==current) panTimer.stop();
+        else if (pan) {
+            panOrigin=next;
+            video=videoPixels();
+            update();
+        } else if (!panTimer.isActive()) panTimer.start();
+    }
+    const auto p=pointer-video.topLeft();
+    LiSendMousePositionEvent(qBound(0,p.x(),video.width()-1),qBound(0,p.y(),video.height()-1),
+                             video.width(),video.height());
+}
 void Viewer::mouseMoveEvent(QMouseEvent *e) {
     if (!inputReady()) return;
     if (gameMouse) {
@@ -843,18 +1096,16 @@ void Viewer::mouseMoveEvent(QMouseEvent *e) {
 #endif
         return;
     }
-    auto view=viewport();
-    if (view.width()<2 || view.height()<2) return;
-    const auto ratio=devicePixelRatioF();
-    const auto p=((e->position()-view.topLeft())*ratio).toPoint();
-    const auto pixels=(view.size()*ratio).toSize();
-    LiSendMousePositionEvent(qBound(0,p.x(),pixels.width()-1),qBound(0,p.y(),pixels.height()-1),
-                             pixels.width(),pixels.height());
+    if (!isActiveWindow() && e->buttons()==Qt::NoButton && heldButtons.isEmpty()) {
+        releasePointer();
+        return;
+    }
+    moveAbsolute(e->position());
 }
 void Viewer::button(QMouseEvent *e,bool down) {
     if (!inputReady()) return;
     int b=e->button()==Qt::LeftButton?BUTTON_LEFT:e->button()==Qt::RightButton?BUTTON_RIGHT:e->button()==Qt::MiddleButton?BUTTON_MIDDLE:0;
-    if (!b || (down&&!viewport().contains(e->position()))) return;
+    if (!b || (down && !gameMouse && !overVideo(e->position(),videoPixels()))) return;
     mouseMoveEvent(e);
     if (down) heldButtons.insert(b);
     else if (!heldButtons.remove(b)) return;
@@ -862,5 +1113,8 @@ void Viewer::button(QMouseEvent *e,bool down) {
 }
 void Viewer::mousePressEvent(QMouseEvent *e){button(e,true);}
 void Viewer::mouseReleaseEvent(QMouseEvent *e){button(e,false);}
-void Viewer::wheelEvent(QWheelEvent *e){if (inputReady()) LiSendHighResScrollEvent(e->angleDelta().y());}
+void Viewer::wheelEvent(QWheelEvent *e) {
+    if (inputReady() && (gameMouse || overVideo(e->position(),videoPixels())))
+        LiSendHighResScrollEvent(e->angleDelta().y());
+}
 

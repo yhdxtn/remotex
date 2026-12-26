@@ -13,6 +13,7 @@
 #include <QMessageBox>
 #include <QTimer>
 #include <QNetworkProxy>
+#include <QHostInfo>
 #include <QSettings>
 #include <QPushButton>
 #include <QTableWidget>
@@ -372,6 +373,13 @@ public:
         }
         p.fillRect(width()*2/5,height()/4,width()/5,height()/6,
                    mouse && (keys%2)?Qt::white:Qt::black);
+        p.fillRect(20,20,480,66,Qt::white);
+        p.setPen(QColor(21,30,52));
+        QFont textFont("Microsoft YaHei UI");
+        textFont.setPixelSize(13);
+        p.setFont(textFont);
+        p.drawText(30,44,QStringLiteral("远程桌面  连接质量  AaBb  0123456789   1080p"));
+        p.drawText(30,68,QStringLiteral("文件  编辑  查看  帮助    RemoteX  1Il  0Oo"));
         p.setPen(Qt::white);
         p.setFont(QFont("Segoe UI",25));
         p.drawText(rect(),Qt::AlignCenter,"RemoteX  ·  Windows test  "+QTime::currentTime().toString("hh:mm:ss.zzz")+
@@ -659,6 +667,7 @@ int main(int argc,char**argv){
     QTimer tick;
     QElapsedTimer clock,live,frameClock,lastInput;
     InputRoundTrip roundTrip;
+    const int durationMs=qBound(10000,data["duration_ms"].toInt(10000),45000);
     int lastInputPaint=0;
     int initialDecoded=0,initialPainted=0,initialConverted=0,initialRefreshed=0;
     quint64 initialDrawingUs=0;
@@ -667,7 +676,7 @@ int main(int argc,char**argv){
     SDL_AudioDeviceID tone=0;
     QObject::connect(&tick,&QTimer::timeout,&app,[&]{
         if(previous!=w.status.text()){previous=w.status.text();record(previous);}
-        if(clock.elapsed()>85000){record("timeout");app.exit(5);return;}
+        if(clock.elapsed()>120000){record("timeout");app.exit(5);return;}
         if (!w.desktop.session().isEmpty()) started=true;
         if (started && w.desktop.session().isEmpty()){
             record("closed");
@@ -700,7 +709,7 @@ int main(int argc,char**argv){
         }
         if(auto *screen=w.desktop.screen()){
             if(!live.isValid()) live.start();
-            if (firstFrame && frameClock.elapsed()>=10000 &&
+            if (firstFrame && frameClock.elapsed()>=durationMs &&
                 (toolsReady() || frameClock.elapsed()>=25000)) {
                 if (!toolsReady()) record("Session tools did not finish");
                 if (auto *hint=screen->findChild<QLabel*>("clipboardNotice"); hint && hint->isVisible())
@@ -714,6 +723,14 @@ int main(int argc,char**argv){
                        .arg((screen->converted.load()-initialConverted)/seconds,0,'f',1)
                        .arg((screen->refreshed-initialRefreshed)/seconds,0,'f',1)
                        .arg((screen->drawingUs-initialDrawingUs)/1000.0/std::max(1,screen->presentedFrames()-initialPainted),0,'f',2));
+                record(QString("Stage ms pair=%1 info=%2 list=%3 launch=%4 rtsp=%5")
+                    .arg(screen->pairingMs.load()).arg(screen->infoMs.load()).arg(screen->listMs.load())
+                    .arg(screen->launchMs.load()).arg(screen->rtspMs.load()));
+                RTP_VIDEO_STATS stats{};
+                LiGetRTPVideoStats(&stats);
+                record(QString("RTP video=%1 fec=%2 repaired=%3 failed=%4 reordered=%5 invalid=%6")
+                    .arg(stats.packetCountVideo).arg(stats.packetCountFec).arg(stats.packetCountFecRecovered)
+                    .arg(stats.packetCountFecFailed).arg(stats.packetCountOOS).arg(stats.packetCountInvalid));
                 roundTrip.report();
                 passed=passed && roundTrip.received();
                 if (auto *hud=screen->findChild<QLabel*>("performanceHud"); hud && hud->isVisible())
@@ -740,6 +757,10 @@ int main(int argc,char**argv){
                 auto c=image.pixelColor(image.width()/4,image.height()/4);
                 auto d=image.pixelColor(image.width()*3/4,image.height()*3/4);
                 const bool matched=screen->connected && c.red()>170 && c.green()<95 && d.green()>130 && d.red()<90;
+                if (matched && data["text_sample"].toBool() && frameClock.elapsed()>5000) {
+                    data.remove("text_sample");
+                    image.copy(20,20,480,66).save("text-sample.png");
+                }
                 if(!pressed && matched){
                     pressed=true;
                     record("test pattern matched");

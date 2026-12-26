@@ -7,6 +7,7 @@
 struct Launch {
     QByteArray version,gfe,url;
     int codecs;
+    int pairingMs{},infoMs{},listMs{},launchMs{};
     STREAM_CONFIGURATION stream;
 };
 class PendingGameStreamIdentity;

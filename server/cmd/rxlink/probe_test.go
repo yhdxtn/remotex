@@ -103,7 +103,7 @@ func checkProbeReady(t *testing.T, viewer, host *quic.Conn) {
 }
 
 func TestDownlinkProbe(t *testing.T) {
-	for _, limit := range []int{2000, 3000, 0} {
+	for _, limit := range []int{2000, 3000, 5000, 0} {
 		t.Run(fmt.Sprintf("limit_%d_kbps", limit), func(t *testing.T) {
 			viewer, host := probePair(t, limit)
 			started := time.Now()

@@ -19,7 +19,7 @@ struct StreamDisplay {
 };
 constexpr StreamProfile preferredProfile(StreamQuality quality) {
     switch (quality) {
-    case StreamQuality::Smooth:      return {1280, 720, 60, 8000};
+    case StreamQuality::Smooth:      return {1920, 1080, 60, 12000};
     case StreamQuality::Competitive: return {1920, 1080, 120, 28000};
     default:                         return {2560, 1440, 60, 30000};
     }
@@ -42,14 +42,18 @@ inline StreamProfile streamProfile(StreamQuality quality,int downlinkKbps=0,
     const bool clear=quality==StreamQuality::Clear;
     if (clear && (!host.valid() || !display.valid() || downlinkKbps<30000))
         profile={1920,1080,60,18000};
+    // Zero is a legacy peer. A negotiated probe that never delivered a
+    // usable sample must not start by flooding the link at 18-28 Mbps.
     const int budget=downlinkKbps>0 ? std::clamp(downlinkKbps/10*6,700,profile.bitrateKbps)
-                                    : profile.bitrateKbps;
-    if (budget<10500) profile.fps=60;
-    if (budget<4500 && !clear) {
+                                    : (downlinkKbps<0 ? 1800 : profile.bitrateKbps);
+    // At 4-6 Mbps the encoder can still sustain 1080p60 with less detail.
+    // Reduce bitrate before cadence. Reserve 120 Hz for high-refresh paths.
+    if (budget<9000) profile.fps=60;
+    if (budget<2100 && !clear) {
         profile.width=1280;
         profile.height=720;
     }
-    if (budget<1400 || (clear && budget<3600)) profile.fps=30;
+    if (budget<1300) profile.fps=30;
     profile.fps=refreshLimit(refreshLimit(profile.fps,host.hz),display.hz);
 
     // Preserve the source aspect ratio. An area limit also accommodates portrait
@@ -66,8 +70,8 @@ inline StreamProfile streamProfile(StreamQuality quality,int downlinkKbps=0,
     // Scale the useful maximum with the actual raster and cadence. Keep a
     // floor for control overhead, small screens and detailed static text.
     const int area=profile.width*profile.height;
-    const int normal=clear ? 18000 : (quality==StreamQuality::Smooth ? 8000 : 28000);
-    const int basePixels=quality==StreamQuality::Smooth ? 1280*720 : 1920*1080;
+    const int normal=clear ? 18000 : (quality==StreamQuality::Smooth ? 12000 : 28000);
+    constexpr int basePixels=1920*1080;
     const double cadence=0.5+0.5*profile.fps/preferredProfile(quality).fps;
     const int useful=std::max(2000,int(normal*cadence*area/basePixels));
     profile.bitrateKbps=std::min(budget,useful);

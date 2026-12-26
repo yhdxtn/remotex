@@ -25,10 +25,24 @@ int main() {
     assert(fast.width==1920 && fast.height==1080 && fast.fps==120 && fast.bitrateKbps==28000);
     const auto limited=streamProfile(StreamQuality::Competitive,65000,fullHD,quadHD);
     assert(limited.fps==60 && limited.bitrateKbps<fast.bitrateKbps && !limited.prefer444);
+    for (const int measured:{3970,5030,5900,16000}) {
+        for (const auto mode:{StreamQuality::Clear,StreamQuality::Smooth,StreamQuality::Competitive}) {
+            const auto p=streamProfile(mode,measured,fullHD,wide);
+            assert(p.width==1920 && p.height==1080 && p.fps==60);
+            assert(p.bitrateKbps<=measured*6/10);
+        }
+    }
+    const auto unlocked=streamProfile(StreamQuality::Competitive,15000,{1920,1080,119},wide);
+    assert(unlocked.fps==120 && unlocked.width==1920 && unlocked.height==1080);
+    assert(streamProfile(StreamQuality::Competitive,14000,quadHD,wide).fps==60);
+    assert(streamProfile(StreamQuality::Competitive,65000,quadHD,fullHD).fps==60);
     const auto narrow=streamProfile(StreamQuality::Competitive,3000);
     assert(narrow.height==720 && narrow.fps==60 && narrow.bitrateKbps==1800);
     const auto text=streamProfile(StreamQuality::Clear,2000);
     assert(text.height==1080 && text.fps==30 && text.bitrateKbps==1200 && !text.prefer444);
+    const auto timedOut=streamProfile(StreamQuality::Smooth,-1,fullHD,wide);
+    assert(timedOut.bitrateKbps==1800 && timedOut.height==720 && timedOut.fps<=60);
+    assert(streamProfile(StreamQuality::Clear,-1,fullHD,wide).bitrateKbps==1800);
     const auto legacy=streamProfile(StreamQuality::Clear,0,{},quadHD);
     assert(legacy.width==1920 && legacy.height==1080 && legacy.bitrateKbps==18000 && !legacy.prefer444);
     const auto invalid=streamProfile(StreamQuality::Clear,INT_MAX,{INT_MIN,INT_MAX,0},quadHD);

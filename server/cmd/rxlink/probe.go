@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	probeWindow = 900 * time.Millisecond
-	probeBytes  = 1536 << 10
+	probeWindow = 650 * time.Millisecond
+	probeBytes  = 512 << 10
 	probeWarmup = 32 << 10
 )
 

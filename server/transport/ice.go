@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -21,6 +22,10 @@ type Description struct {
 type Endpoint struct {
 	agent    *ice.Agent
 	gathered <-chan struct{}
+	changed  <-chan struct{}
+
+	remoteMu    sync.Mutex
+	remoteCount int
 }
 
 // DesktopOptions bounds the wait for blocked STUN while TURN is gathered
@@ -63,9 +68,16 @@ func StartGather(servers []*stun.URI, options ...ice.AgentOption) (*Endpoint, er
 		return nil, err
 	}
 	complete := make(chan struct{})
+	changed := make(chan struct{}, 1)
 	if err := agent.OnCandidate(func(candidate ice.Candidate) {
 		if candidate == nil {
 			close(complete)
+			return
+		}
+		// Coalesce interface bursts. Never block Pion on signaling or HTTPS.
+		select {
+		case changed <- struct{}{}:
+		default:
 		}
 	}); err != nil {
 		_ = agent.Close()
@@ -75,49 +87,84 @@ func StartGather(servers []*stun.URI, options ...ice.AgentOption) (*Endpoint, er
 		_ = agent.Close()
 		return nil, err
 	}
-	return &Endpoint{agent: agent, gathered: complete}, nil
+	return &Endpoint{agent: agent, gathered: complete, changed: changed}, nil
 }
 
+// Gathered closes when all local STUN and TURN transactions have finished.
+func (e *Endpoint) Gathered() <-chan struct{} { return e.gathered }
+
 func (e *Endpoint) Description(ctx context.Context) (Description, error) {
+	desc, _, err := e.description(ctx, nil)
+	return desc, err
+}
+
+// NextDescription returns a snapshot on candidate changes, and whether the
+// generation is complete. A single signaling writer consumes these updates.
+func (e *Endpoint) NextDescription(ctx context.Context) (Description, bool, error) {
+	return e.description(ctx, e.changed)
+}
+
+func (e *Endpoint) description(ctx context.Context, changed <-chan struct{}) (Description, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return Description{}, err
+		return Description{}, false, err
 	}
 	select {
+	case <-changed:
 	case <-e.gathered:
 	case <-ctx.Done():
-		return Description{}, ctx.Err()
+		return Description{}, false, ctx.Err()
+	}
+	// Check completion before taking the snapshot so the last candidate
+	// can never be omitted if gathering completes concurrently.
+	complete := false
+	select {
+	case <-e.gathered:
+		complete = true
+	default:
 	}
 	var result Description
 	var err error
 	result.UsernameFragment, result.Password, err = e.agent.GetLocalUserCredentials()
 	if err != nil {
-		return Description{}, err
+		return Description{}, false, err
 	}
 	candidates, err := e.agent.GetLocalCandidates()
 	if err != nil {
-		return Description{}, err
+		return Description{}, false, err
 	}
 	for _, candidate := range candidates {
 		result.Candidates = append(result.Candidates, candidate.Marshal())
 	}
 	if len(result.Candidates) == 0 {
-		return Description{}, errors.New("no local candidates")
+		return Description{}, false, errors.New("no local candidates")
 	}
-	return result, nil
+	return result, complete, nil
+}
+
+// AddRemoteCandidates can run concurrently with Connect. Apply the same
+// candidate budget to the initial offer and all subsequent batches combined.
+func (e *Endpoint) AddRemoteCandidates(candidates []string) error {
+	e.remoteMu.Lock()
+	defer e.remoteMu.Unlock()
+	if len(candidates) > 64-e.remoteCount {
+		return errors.New("too many remote candidates")
+	}
+	for _, encoded := range candidates {
+		candidate, err := ice.UnmarshalCandidate(encoded)
+		if err != nil {
+			return errors.New("invalid remote ICE candidate")
+		}
+		if err = e.agent.AddRemoteCandidate(candidate); err != nil {
+			return err
+		}
+		e.remoteCount++
+	}
+	return nil
 }
 
 func (e *Endpoint) Connect(ctx context.Context, remote Description, initiator bool) (net.Conn, error) {
-	if len(remote.Candidates) > 64 {
-		return nil, errors.New("too many remote candidates")
-	}
-	for _, encoded := range remote.Candidates {
-		candidate, err := ice.UnmarshalCandidate(encoded)
-		if err != nil {
-			return nil, err
-		}
-		if err = e.agent.AddRemoteCandidate(candidate); err != nil {
-			return nil, err
-		}
+	if err := e.AddRemoteCandidates(remote.Candidates); err != nil {
+		return nil, err
 	}
 	if initiator {
 		return e.agent.Dial(ctx, remote.UsernameFragment, remote.Password)

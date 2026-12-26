@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -86,7 +87,65 @@ av1_mode = 1
 	return file, nil
 }
 
+// All offsets share a start time because ICE and process creation overlap.
+// Keep diagnostics in the private session directory alongside host.log.
+type hostTiming struct {
+	begin, configured, started, handshake, ready time.Time
+}
+
+func (t hostTiming) write(dir string) {
+	line := fmt.Sprintf("begin=%s config_ready_ms=%d process_started_ms=%d peer_secure_ms=%d pairing_ready_ms=%d\n",
+		t.begin.Format("2006-01-02 15:04:05.000"), t.configured.Sub(t.begin).Milliseconds(),
+		t.started.Sub(t.begin).Milliseconds(), t.handshake.Sub(t.begin).Milliseconds(), t.ready.Sub(t.begin).Milliseconds())
+	_ = os.WriteFile(filepath.Join(dir, "host-timing.log"), []byte(line), 0600)
+}
+
+type pairHost func(context.Context, string) error
+
+// Start only after /link approval and Windows host preflight. Never pass a
+// PIN to the process until the caller finishes the authenticated handshake.
+func launchDuringHandshake(ctx context.Context, timing *hostTiming, launch func(context.Context) (pairHost, func(), error)) (pairHost, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	var pair pairHost
+	var stop func()
+	var err error
+	launched := make(chan struct{})
+	go func() {
+		defer close(launched)
+		pair, stop, err = launch(ctx)
+	}()
+	cleanup := func() {
+		cancel()
+		<-launched
+		if stop != nil {
+			stop()
+		}
+	}
+	return func(peer context.Context, pin string) error {
+		handshake := time.Now()
+		select {
+		case <-peer.Done():
+			return peer.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-launched:
+		}
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := peer.Err(); err != nil {
+			return err
+		}
+		timing.handshake = handshake
+		return pair(peer, pin)
+	}, cleanup
+}
+
 func prepareHost(ctx context.Context, secureHost bool) (func(context.Context, string) error, func(), error) {
+	timing := hostTiming{begin: time.Now()}
 	for _, port := range tcpPorts {
 		l, e := net.Listen("tcp4", addr(false, port))
 		if e != nil {
@@ -102,11 +161,25 @@ func prepareHost(ctx context.Context, secureHost bool) (func(context.Context, st
 	if err != nil {
 		return nil, nil, err
 	}
+	if runtime.GOOS == "windows" {
+		pair, cleanup := launchDuringHandshake(ctx, &timing, func(ctx context.Context) (pairHost, func(), error) {
+			return launchHost(ctx, dir, engine, options, &timing)
+		})
+		return pair, cleanup, nil
+	}
+	return launchHost(ctx, dir, engine, options, &timing)
+}
+
+func launchHost(ctx context.Context, dir, engine, options string, timing *hostTiming) (pairHost, func(), error) {
+	err := ctx.Err()
 	defer func() {
 		if err != nil {
 			_ = os.RemoveAll(dir)
 		}
 	}()
+	if err != nil {
+		return nil, nil, err
+	}
 	file, err := writeHostConfig(dir, options)
 	if err != nil {
 		return nil, nil, err
@@ -117,22 +190,25 @@ func prepareHost(ctx context.Context, secureHost bool) (func(context.Context, st
 	if err != nil {
 		return nil, nil, err
 	}
+	timing.configured = time.Now()
 	stop, err := startSunshine(cmd, dir)
 	if err != nil {
 		input.Close()
 		return nil, nil, err
 	}
+	timing.started = time.Now()
+	var logging sync.WaitGroup
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait(); close(done) }()
 	cleanup := func() {
 		input.Close()
 		stop()
 		<-done
+		logging.Wait()
 		_ = os.RemoveAll(dir)
 	}
-	started := time.Now()
 	return func(ctx context.Context, pin string) error {
-		ctx, cancel := context.WithDeadline(ctx, started.Add(55*time.Second))
+		ctx, cancel := context.WithDeadline(ctx, timing.started.Add(55*time.Second))
 		defer cancel()
 		// On Windows a failed loopback connect can otherwise take seconds to
 		// report refusal. Probe immediately if ICE finished after Sunshine.
@@ -149,7 +225,11 @@ func prepareHost(ctx context.Context, secureHost bool) (func(context.Context, st
 				if runtime.GOOS == "linux" && desktopState() != desktopUnlocked {
 					return errors.New("X11 session is no longer active and unlocked")
 				}
+				timing.ready = time.Now()
 				_, err := fmt.Fprintln(input, pin)
+				if runtime.GOOS == "windows" {
+					logging.Go(func() { timing.write(dir) })
+				}
 				return err
 			}
 			select {
