@@ -8,6 +8,10 @@ class QWidget;
 
 namespace TextClipboard {
 inline constexpr qsizetype limit=64*1024;
+#ifdef Q_OS_LINUX
+quint32 sequence();
+bool interactive();
+#endif
 enum class Result { Done, Busy, Skipped, Failed };
 
 // A pending transfer must never replace a newer copy made by the user.

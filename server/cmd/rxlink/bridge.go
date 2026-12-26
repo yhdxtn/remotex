@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,12 +88,26 @@ func sendTCP(ctx context.Context, q *quic.Conn, listener net.Listener, index int
 			return err
 		}
 		go func() {
+			// HTTP, TLS and RTSP all start with client data. Send the port
+			// selector in that same write, avoiding a separate QUIC packet
+			// for every short-lived pairing and RTSP connection.
+			var first [payloadSize]byte
+			first[0] = byte(index)
+			stop := context.AfterFunc(ctx, func() { c.Close() })
+			_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+			n, _ := c.Read(first[1:])
+			stop()
+			if n == 0 {
+				c.Close()
+				return
+			}
+			_ = c.SetReadDeadline(time.Time{})
 			stream, err := q.OpenStreamSync(ctx)
 			if err != nil {
 				c.Close()
 				return
 			}
-			if _, err = stream.Write([]byte{byte(index)}); err != nil {
+			if _, err = stream.Write(first[:n+1]); err != nil {
 				c.Close()
 				stream.CancelRead(1)
 				stream.CancelWrite(1)
@@ -229,8 +244,53 @@ const (
 	desktopSecure   byte = 4
 )
 
-// The readiness byte is unchanged for older peers. Following bytes carry
-// state changes over the same authenticated stream, independently of video.
+// Only the capability bit is signaled through the server. The optional
+// geometry travels with the first byte on the authenticated ready stream.
+type hostDisplay struct {
+	Width  uint32 `json:"host_width,omitempty"`
+	Height uint32 `json:"host_height,omitempty"`
+	Hz     uint32 `json:"host_hz,omitempty"`
+}
+
+func (d hostDisplay) addTo(message map[string]any) {
+	if d.Width > 0 {
+		message["host_width"] = d.Width
+	}
+	if d.Height > 0 {
+		message["host_height"] = d.Height
+	}
+	if d.Hz > 0 {
+		message["host_hz"] = d.Hz
+	}
+}
+
+func writeReady(stream io.Writer, display *hostDisplay) error {
+	data := []byte{hostReadyAck}
+	if display != nil {
+		data = binary.BigEndian.AppendUint32(data, display.Width)
+		data = binary.BigEndian.AppendUint32(data, display.Height)
+		data = binary.BigEndian.AppendUint32(data, display.Hz)
+	}
+	_, err := stream.Write(data)
+	return err
+}
+
+func readReady(ctx context.Context, stream *quic.ReceiveStream, display *hostDisplay) error {
+	stop := context.AfterFunc(ctx, func() { stream.CancelRead(0) })
+	defer stop()
+	var ack [1]byte
+	if _, err := io.ReadFull(stream, ack[:]); err != nil || ack[0] != hostReadyAck {
+		return errors.New("host did not become ready")
+	}
+	if display == nil {
+		return nil
+	}
+	_ = stream.SetReadDeadline(time.Now().Add(4 * time.Second))
+	defer stream.SetReadDeadline(time.Time{})
+	return binary.Read(stream, binary.BigEndian, display)
+}
+
+// After readiness each byte represents one state change, independently of video.
 func desktopStage(state byte) string {
 	switch state {
 	case desktopLocked:
@@ -243,13 +303,20 @@ func desktopStage(state byte) string {
 	return ""
 }
 
-func sendDesktopState(ctx context.Context, stream *quic.SendStream, secureHost bool, tools *auxiliary) {
+func sendDesktopState(ctx context.Context, cancel context.CancelFunc, stream *quic.SendStream, secureHost bool, tools *auxiliary) {
 	defer stream.Close()
+	if runtime.GOOS == "linux" {
+		// X11 sharing requires the lock-state monitor for the entire session.
+		defer cancel()
+	}
 	ticker := time.NewTicker(750 * time.Millisecond)
 	defer ticker.Stop()
 	var previous byte
 	for {
 		state := desktopState()
+		if runtime.GOOS == "linux" && state != desktopUnlocked {
+			return
+		}
 		if secureHost && state == desktopLocked {
 			state = desktopSecure
 		}
@@ -285,7 +352,7 @@ func receiveDesktopState(ctx context.Context, stream *quic.ReceiveStream, progre
 	}
 }
 
-func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, progress func(string), secureHost bool, tools *auxiliary) error {
+func bridge(ctx context.Context, q *quic.Conn, viewer bool, display *hostDisplay, ready func() error, progress func(string), secureHost bool, tools *auxiliary) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var group sync.WaitGroup
@@ -334,9 +401,8 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, 
 		if err != nil {
 			return err
 		}
-		var ack [1]byte
-		if _, err = io.ReadFull(stream, ack[:]); err != nil || ack[0] != hostReadyAck {
-			return errors.New("host did not become ready")
+		if err = readReady(ctx, stream, display); err != nil {
+			return err
 		}
 		stateStream = func() { receiveDesktopState(ctx, stream, progress) }
 	} else {
@@ -345,10 +411,10 @@ func bridge(ctx context.Context, q *quic.Conn, viewer bool, ready func() error, 
 		if err != nil {
 			return err
 		}
-		if _, err = stream.Write([]byte{hostReadyAck}); err != nil {
+		if err = writeReady(stream, display); err != nil {
 			return err
 		}
-		stateStream = func() { sendDesktopState(ctx, stream, secureHost, tools) }
+		stateStream = func() { sendDesktopState(ctx, cancel, stream, secureHost, tools) }
 	}
 	if err := ready(); err != nil {
 		return err

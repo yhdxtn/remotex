@@ -19,10 +19,40 @@ type Description struct {
 
 // Endpoint owns one ICE generation and one nominated datagram connection.
 type Endpoint struct {
-	agent *ice.Agent
+	agent    *ice.Agent
+	gathered <-chan struct{}
+}
+
+// DesktopOptions bounds the wait for blocked STUN while TURN is gathered
+// independently. Prefer direct candidates for ten connectivity check cycles
+// before nominating an available relay.
+func DesktopOptions() []ice.AgentOption {
+	return []ice.AgentOption{
+		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4}),
+		ice.WithSTUNGatherTimeout(1200 * time.Millisecond),
+		ice.WithCheckInterval(100 * time.Millisecond),
+		ice.WithSrflxAcceptanceMinWait(250 * time.Millisecond),
+		ice.WithPrflxAcceptanceMinWait(500 * time.Millisecond),
+		ice.WithRelayAcceptanceMinWait(time.Second),
+	}
 }
 
 func Gather(ctx context.Context, servers []*stun.URI, options ...ice.AgentOption) (*Endpoint, Description, error) {
+	ep, err := StartGather(servers, options...)
+	if err != nil {
+		return nil, Description{}, err
+	}
+	desc, err := ep.Description(ctx)
+	if err != nil {
+		_ = ep.Close()
+		return nil, Description{}, err
+	}
+	return ep, desc, nil
+}
+
+// StartGather lets the host prepare its engine and credentials while Pion
+// gathers candidates. The caller owns the endpoint even if setup is cancelled.
+func StartGather(servers []*stun.URI, options ...ice.AgentOption) (*Endpoint, error) {
 	opts := []ice.AgentOption{
 		ice.WithUrls(servers),
 		ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}),
@@ -30,40 +60,40 @@ func Gather(ctx context.Context, servers []*stun.URI, options ...ice.AgentOption
 	}
 	agent, err := ice.NewAgentWithOptions(append(opts, options...)...)
 	if err != nil {
-		return nil, Description{}, err
+		return nil, err
 	}
-	description, err := gather(ctx, agent)
-	if err != nil {
-		_ = agent.Close()
-		return nil, Description{}, err
-	}
-	return &Endpoint{agent: agent}, description, nil
-}
-
-func gather(ctx context.Context, agent *ice.Agent) (Description, error) {
 	complete := make(chan struct{})
 	if err := agent.OnCandidate(func(candidate ice.Candidate) {
 		if candidate == nil {
 			close(complete)
 		}
 	}); err != nil {
-		return Description{}, err
+		_ = agent.Close()
+		return nil, err
 	}
 	if err := agent.GatherCandidates(); err != nil {
+		_ = agent.Close()
+		return nil, err
+	}
+	return &Endpoint{agent: agent, gathered: complete}, nil
+}
+
+func (e *Endpoint) Description(ctx context.Context) (Description, error) {
+	if err := ctx.Err(); err != nil {
 		return Description{}, err
 	}
 	select {
-	case <-complete:
+	case <-e.gathered:
 	case <-ctx.Done():
 		return Description{}, ctx.Err()
 	}
 	var result Description
 	var err error
-	result.UsernameFragment, result.Password, err = agent.GetLocalUserCredentials()
+	result.UsernameFragment, result.Password, err = e.agent.GetLocalUserCredentials()
 	if err != nil {
 		return Description{}, err
 	}
-	candidates, err := agent.GetLocalCandidates()
+	candidates, err := e.agent.GetLocalCandidates()
 	if err != nil {
 		return Description{}, err
 	}

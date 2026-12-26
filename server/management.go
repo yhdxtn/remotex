@@ -10,7 +10,11 @@ import (
 
 func liveAdmin(w http.ResponseWriter, r *http.Request, tx pgx.Tx, p userPrincipal) bool {
 	var ok bool
-	err := tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN user_sessions s ON s.user_id=u.id WHERE ur.user_id=$1 AND u.enabled AND ur.role='admin' AND s.id=$2 AND s.revoked_at IS NULL AND s.access_until>now())", p.ID, p.Session).Scan(&ok)
+	err := tx.QueryRow(r.Context(), `SELECT EXISTS(
+		SELECT 1 FROM user_roles ur JOIN users u ON u.id=ur.user_id JOIN user_sessions s ON s.user_id=u.id
+		WHERE ur.user_id=$1 AND u.enabled AND ur.role='admin' AND s.id=$2
+		AND s.revoked_at IS NULL AND s.access_hash=$3 AND s.access_until>clock_timestamp()
+		FOR SHARE OF ur,u,s)`, p.ID, p.Session, digest(bearer(r))).Scan(&ok)
 	if err != nil {
 		internal(w, err)
 		return false
@@ -46,12 +50,29 @@ func (a *app) addAccount(w http.ResponseWriter, r *http.Request, p userPrincipal
 	if !a.limit(w, r, "admin-create:"+p.ID, 30, 60) {
 		return
 	}
-	err := createUser(r.Context(), a.db, normalizeEmail(in.Email), in.Password, in.Role, p.ID)
+	email := normalizeEmail(in.Email)
+	if !loginName(email) || !validPassword(in.Password) {
+		fail(w, 400, "invalid_email_or_password")
+		return
+	}
+	hash := passwordHash(in.Password)
+	ctx := r.Context()
+	tx, err := a.tx(ctx)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+	if !liveAdmin(w, r, tx, p) {
+		return
+	}
+	err = insertAccount(ctx, tx, email, hash, in.Role, p.ID)
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
 	switch {
 	case errors.Is(err, errExists):
 		fail(w, 409, "account_exists")
-	case errors.Is(err, errCredentials):
-		fail(w, 400, "invalid_email_or_password")
 	case err != nil:
 		internal(w, err)
 	default:
@@ -113,6 +134,10 @@ func (a *app) manageAccount(w http.ResponseWriter, r *http.Request, p userPrinci
 		}
 		_, err = tx.Exec(ctx, "UPDATE users SET password_hash=$2 WHERE id=$1", id, hash)
 	case "role":
+		if otherAdmin == (in.Role == "admin") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		event += "." + in.Role
 		_, err = tx.Exec(ctx, "DELETE FROM user_roles WHERE user_id=$1", id)
 		if err == nil {

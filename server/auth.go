@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/argon2"
@@ -58,7 +59,7 @@ func passwordMatches(encoded, password string) bool {
 	return subtle.ConstantTimeCompare(hash, argon2.IDKey([]byte(password), salt, 3, 64*1024, 1, 32)) == 1
 }
 
-func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role string, actor ...string) error {
+func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role string) error {
 	if !loginName(email) || !validPassword(password) {
 		return errCredentials
 	}
@@ -68,8 +69,15 @@ func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role str
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err = insertAccount(ctx, tx, email, hash, role, ""); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func insertAccount(ctx context.Context, tx pgx.Tx, email, hash, role, actor string) error {
 	var id string
-	err = tx.QueryRow(ctx, "INSERT INTO users(email,password_hash) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id::text", email, hash).Scan(&id)
+	err := tx.QueryRow(ctx, "INSERT INTO users(email,password_hash) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id::text", email, hash).Scan(&id)
 	if absent(err) {
 		return errExists
 	}
@@ -80,13 +88,10 @@ func createUser(ctx context.Context, db *pgxpool.Pool, email, password, role str
 		return err
 	}
 	author, subject := id, role
-	if len(actor) > 0 {
-		author, subject = actor[0], id+"/"+role
+	if actor != "" {
+		author, subject = actor, id+"/"+role
 	}
-	if err = audit(ctx, tx, author, "account.created", subject); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return audit(ctx, tx, author, "account.created", subject)
 }
 
 type userPrincipal struct {
@@ -173,6 +178,15 @@ func (a *app) register(w http.ResponseWriter, r *http.Request) {
 	}
 	var in accountInput
 	if !read(w, r, &in) {
+		return
+	}
+	var enabled bool
+	if err := a.db.QueryRow(r.Context(), "SELECT registration_enabled FROM system_settings WHERE singleton").Scan(&enabled); err != nil {
+		internal(w, err)
+		return
+	}
+	if !enabled {
+		fail(w, 403, "registration_closed")
 		return
 	}
 	err := createUser(r.Context(), a.db, normalizeEmail(in.Email), in.Password, "user")

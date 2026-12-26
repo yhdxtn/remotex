@@ -36,3 +36,21 @@ client/package-windows.ps1 会调用 CMake 构建、Qt 部署工具、客户端�
 4. 双方退出码应为 0。查看日志中画面匹配、帧数、音频消费、鼠标和按键，核对管理后台的路径。原始记录见 docs/evidence。
 
 0.3.0 可信设备联调可在专用被控端测试配置加入布尔字段 trusted=true。首次测试成功后改为 reuse=true，保持同一 Windows 用户和测试配置目录，在控制端设置 launch=true 即可验证重复登录后以单次网页票据发起串流。该模式测试票据签发、客户端解析和实际连接，不包含浏览器外部应用打开提示。
+
+## Linux 构建与跨平台验证
+
+安装 [Debian 13 构建依赖](linux.md) 后，可在仓库根目录运行以下命令。生产打包脚本关闭所有测试驱动开关。请为测试使用独立构建目录。
+
+~~~sh
+mkdir -p build/x11-probe
+(cd server && CGO_ENABLED=0 go build -trimpath -o ../build/x11-probe/rxlink ./cmd/rxlink)
+cmake -S client -B build/x11-probe -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DRX_LINUX_VIEWER_PROBE=ON -DRXLINK="$PWD/build/x11-probe/rxlink"
+cmake --build build/x11-probe
+c++ -std=c++20 tests/streamprofile.cpp -o build/x11-probe/streamprofile
+build/x11-probe/streamprofile
+~~~
+
+跨机测试复用 tests/windows/probe.cpp 中的图像、键鼠和音频断言。Linux 驱动只允许控制端运行，拒绝 host=true 和非空的 tools_probe。使用指定的临时测试账号及仅本次许可的 Windows 测试接收端，按上述协议提供控制端 probe.json，限制权限为 0600。保持 Secret Service 已解锁，在配置文件所在目录启动 build/x11-probe/Probe。正式发行包不包含 Probe 和测试凭证。测试完毕撤销临时设备并停用测试账号。Xvfb 与 SDL 虚拟音频模式只验证软件播放链路。
+
+独立的 tests/streamprofile.cpp 覆盖 16:9、超宽、竖屏、低分辨率、刷新率、带宽档位和绘制节流恢复。不要使用 -DNDEBUG 编译此断言测试。

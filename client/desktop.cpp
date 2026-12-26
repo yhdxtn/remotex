@@ -1,5 +1,6 @@
 #include "desktop.h"
-#include <QCoreApplication>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -33,9 +34,23 @@ void Desktop::start(QString origin,QString session,QByteArray credential,bool vi
     if (sharing) sharing(!viewer);
     output.clear();
     if (viewing && progress) progress("正在协商安全连接…");
-    link.start(QCoreApplication::applicationDirPath()+"/rxlink.exe",QStringList{});
-    link.write(QJsonDocument(QJsonObject{{"origin",origin},{"session",id},
-        {"credential",QString::fromLatin1(credential)},{"viewer",viewer},{"progress",viewer},{"aux",true}}).toJson(QJsonDocument::Compact)+"\n");
+    QJsonObject config{{"origin",origin},{"session",id},{"credential",QString::fromLatin1(credential)},
+                       {"viewer",viewer},{"progress",viewer},{"aux",true}};
+    if (!viewer) {
+        if (const auto screen=QGuiApplication::primaryScreen()) {
+            const QSize pixels=screen->size()*screen->devicePixelRatio();
+            config.insert("host_width",pixels.width());
+            config.insert("host_height",pixels.height());
+            config.insert("host_hz",qRound(screen->refreshRate()));
+        }
+    }
+#ifdef Q_OS_WIN
+    const auto executable=QStringLiteral("/rxlink.exe");
+#else
+    const auto executable=QStringLiteral("/rxlink");
+#endif
+    link.start(QCoreApplication::applicationDirPath()+executable,QStringList{});
+    link.write(QJsonDocument(config).toJson(QJsonDocument::Compact)+"\n");
 }
 void Desktop::ready() {
     output+=link.readAllStandardOutput();
@@ -96,7 +111,9 @@ void Desktop::handleLine(const QByteArray &line) {
         window->finished=[this,session=id](QString reason){
             QTimer::singleShot(0,this,[this,session,reason]{if(session==id)finish(reason);});
         };
-        window->begin(pin,quality,message.value("downlink_kbps").toInt(),std::move(identity));
+        window->begin(pin,quality,message.value("downlink_kbps").toInt(),std::move(identity),
+                      message.value("host_width").toInt(),message.value("host_height").toInt(),
+                      message.value("host_hz").toInt());
     } else report(QString("%1 · 已授权共享本机桌面及键鼠，点击结束可断开").arg(mode));
 }
 void Desktop::showFiles(QWidget *parent) {

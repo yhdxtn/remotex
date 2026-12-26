@@ -28,7 +28,9 @@
 #include <QStackedWidget>
 #include <QClipboard>
 #include <QScopeGuard>
+#ifdef Q_OS_WIN
 #include <qt_windows.h>
+#endif
 #include <QHeaderView>
 #include <QFormLayout>
 #include <QJsonDocument>
@@ -60,6 +62,7 @@ void record(QString text) {
     file.write(QTime::currentTime().toString("HH:mm:ss.zzz ").toUtf8()+text.toUtf8()+"\n");
 }
 
+#ifdef Q_OS_WIN
 class ToolsProbe {
 public:
     ToolsProbe(Desktop &desktop,bool host,QString nonce):tools(desktop.tools),host(host),nonce(std::move(nonce)) {
@@ -339,6 +342,8 @@ private:
     int phase=0,snapshotAttempts=0;
 };
 
+#endif
+
 class Pattern : public QWidget {
 public:
     Pattern() {
@@ -585,7 +590,9 @@ static int localUiTest(QApplication &app) {
 int main(int argc,char**argv){
     QApplication app(argc,argv);
     app.styleHints()->setColorScheme(Qt::ColorScheme::Light);
+#ifdef Q_OS_WIN
     if (app.arguments().contains("--local-files")) return ToolsProbe::localFileTest(app);
+#endif
     QSslSocket::setActiveBackend("openssl");
     app.setOrganizationName("RemoteX-Lab");
     app.setApplicationName("TwoWindowsProbe");
@@ -597,6 +604,10 @@ int main(int argc,char**argv){
     auto data=QJsonDocument::fromJson(cfg.readAll()).object();
     cfg.close();
     const bool host=data["host"].toBool();
+#ifdef Q_OS_LINUX
+    // Only the dedicated Windows lab receiver handles test approvals.
+    if (host || !data["tools_probe"].toString().isEmpty()) return 3;
+#endif
     const bool guest=host && data["guest"].toBool();
     if(!data["email"].toString().endsWith("@example.test") || data["peer"].toString().isEmpty()
        || (!guest && data["credential"].toString().isEmpty())) return 3;
@@ -614,6 +625,7 @@ int main(int argc,char**argv){
     Window w;
     const bool competitive=data["competitive"].toBool();
     if (competitive) w.quality->button(int(StreamQuality::Competitive))->setChecked(true);
+#ifdef Q_OS_WIN
     const auto nonce=data["tools_probe"].toString();
     std::unique_ptr<ToolsProbe> tools;
     if (!nonce.isEmpty()) {
@@ -627,6 +639,10 @@ int main(int argc,char**argv){
             };
         }
     }
+    const auto toolsReady=[&]{return !tools || tools->passed();};
+#else
+    const auto toolsReady=[] {return true;};
+#endif
     w.show();
     w.server->setText(origin);
     if(!guest){
@@ -655,10 +671,12 @@ int main(int argc,char**argv){
         if (!w.desktop.session().isEmpty()) started=true;
         if (started && w.desktop.session().isEmpty()){
             record("closed");
-            app.exit((host?(pattern.mouse && pattern.keys && tone):passed) && (!tools || tools->passed())?0:4);
+            app.exit((host?(pattern.mouse && pattern.keys && tone):passed) && toolsReady()?0:4);
             return;
         }
+#ifdef Q_OS_WIN
         if (tools) tools->tick(&w);
+#endif
         if(host && (started || (guest && announced))){
             if(!pattern.isVisible()){
                 pattern.setWindowFlag(Qt::WindowStaysOnTopHint);
@@ -683,8 +701,8 @@ int main(int argc,char**argv){
         if(auto *screen=w.desktop.screen()){
             if(!live.isValid()) live.start();
             if (firstFrame && frameClock.elapsed()>=10000 &&
-                (!tools || tools->passed() || frameClock.elapsed()>=25000)) {
-                if (tools && !tools->passed()) record("Session tools did not finish");
+                (toolsReady() || frameClock.elapsed()>=25000)) {
+                if (!toolsReady()) record("Session tools did not finish");
                 if (auto *hint=screen->findChild<QLabel*>("clipboardNotice"); hint && hint->isVisible())
                     record("Windows clipboard busy notice visible");
                 const auto seconds=frameClock.elapsed()/1000.0;

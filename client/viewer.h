@@ -16,7 +16,8 @@ class Viewer final : public QWidget {
 public:
     explicit Viewer(QWidget *owner);
     ~Viewer() override;
-    void begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::shared_ptr<PendingGameStreamIdentity> identity={});
+    void begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::shared_ptr<PendingGameStreamIdentity> identity={},
+               int hostWidth=0,int hostHeight=0,int hostHz=0);
     StreamProfile requestedStream() const {return requested;}
     void stop();
     void present(QImage frame,quint64 queuedAtUs=0);
@@ -36,7 +37,10 @@ public:
     std::atomic<bool> connected{false};
     QImage currentFrame() const {return shown;}
 protected:
+#ifdef Q_OS_WIN
     bool nativeEvent(const QByteArray &, void *, qintptr *) override;
+#endif
+    bool event(QEvent *event) override;
     void paintEvent(QPaintEvent *) override;
     void closeEvent(QCloseEvent *) override;
     void hideEvent(QHideEvent *) override;
@@ -57,12 +61,13 @@ private:
     QPoint previousCursor;
     bool inputReady() const;
     void refreshFrame();
+    void samplePerformance();
     void checkStream();
     void resetDesktop();
     void updateStreamTitle();
     void updateHud();
     void showNotice(const QString &title, const QString &details);
-    QRect viewport() const;
+    QRectF viewport() const;
     QSet<int> heldKeys,heldButtons;
     QImage pending,shown;
     quint64 pendingQueuedUs=0,shownQueuedUs=0;
@@ -72,7 +77,10 @@ private:
     StreamProfile requested{};
     int estimatedKbps=0;
     QLabel *clipboardNotice=nullptr;
-    QTimer hudTimer;
+    QTimer performanceTimer,frameTimer;
+    PresentationRate presentation;
+    quint64 nextPaintUs=0,repaintUs=0;
+    int repaintCount=0;
     QLabel *hud=nullptr;
     struct HudSample {
         quint64 startUs=0,frameTimeUs=0;

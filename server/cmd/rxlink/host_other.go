@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package main
 
@@ -9,7 +9,7 @@ import (
 )
 
 func prepareHost(context.Context, bool) (func(context.Context, string) error, func(), error) {
-	return nil, nil, errors.New("Sunshine management requires Windows")
+	return nil, nil, errors.New("Sunshine management requires Windows or Linux X11")
 }
 
 func desktopState() byte { return 0 }

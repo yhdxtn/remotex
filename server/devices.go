@@ -245,6 +245,9 @@ func (a *app) grant(w http.ResponseWriter, r *http.Request, p userPrincipal) {
 		return
 	}
 	defer tx.Rollback(ctx)
+	if p.Admin && r.Method == http.MethodDelete && !liveAdmin(w, r, tx, p) {
+		return
+	}
 	var allowed bool
 	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM devices d LEFT JOIN users u ON u.id=d.owner_id WHERE d.id=$1 AND ((d.owner_id=$2 AND d.enabled AND u.enabled) OR $3::boolean))", target, p.ID, p.Admin && r.Method == "DELETE").Scan(&allowed)
 	if err != nil {
@@ -301,6 +304,9 @@ func (a *app) disableDevice(w http.ResponseWriter, r *http.Request, p userPrinci
 		return
 	}
 	defer tx.Rollback(ctx)
+	if p.Admin && !liveAdmin(w, r, tx, p) {
+		return
+	}
 	tag, err := tx.Exec(ctx, "UPDATE devices SET enabled=false WHERE id=$1 AND (owner_id=$2 OR $3::boolean) AND EXISTS(SELECT 1 FROM device_credentials WHERE device_id=devices.id)", id, p.ID, p.Admin)
 	if err != nil {
 		internal(w, err)

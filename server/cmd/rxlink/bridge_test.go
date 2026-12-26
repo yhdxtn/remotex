@@ -2,10 +2,146 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"testing"
+	"time"
 )
+
+func TestTCPSelectorWithInitialData(t *testing.T) {
+	viewer, host := probePair(t, 0)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	go sendTCP(ctx, viewer, listener, 2)
+	client, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	deadline, _ := ctx.Deadline()
+	_ = client.SetDeadline(deadline)
+	body := bytes.Repeat([]byte("RTSP request"), 1024)
+	if _, err = client.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := host.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.SetDeadline(deadline)
+	got, err := io.ReadAll(s)
+	if err != nil || !bytes.Equal(got, append([]byte{2}, body...)) {
+		t.Fatalf("selector or first TCP bytes lost: %v", err)
+	}
+	if _, err = s.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if response, err := io.ReadAll(client); err != nil || string(response) != "ok" {
+		t.Fatalf("TCP response lost: %v", err)
+	}
+}
+
+func TestReadyDisplay(t *testing.T) {
+	viewer, host := probePair(t, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var c config
+	if err := json.Unmarshal([]byte(`{"host_width":3440,"host_height":1440,"host_hz":165}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	// Windows service workers receive the same config through a JSON pipe.
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var worker config
+	if err := json.Unmarshal(data, &worker); err != nil {
+		t.Fatal(err)
+	}
+	var legacy offer
+	if err := json.Unmarshal([]byte(`{"aux":true,"probe":true}`), &legacy); err != nil || legacy.Display {
+		t.Fatal("legacy offer changed")
+	}
+	for _, sender := range []*hostDisplay{nil, &worker.hostDisplay, {Width: 2560}} {
+		out, err := host.OpenUniStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = writeReady(out, sender); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = out.Write([]byte{desktopUnlocked}); err != nil {
+			t.Fatal(err)
+		}
+		if err = out.Close(); err != nil {
+			t.Fatal(err)
+		}
+		in, err := viewer.AcceptUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var received *hostDisplay
+		if sender != nil {
+			received = new(hostDisplay)
+		}
+		if err := readReady(ctx, in, received); err != nil {
+			t.Fatal(err)
+		}
+		rest, err := io.ReadAll(in)
+		if err != nil || !bytes.Equal(rest, []byte{desktopUnlocked}) {
+			t.Fatalf("desktop state lost after ready: %v %v", rest, err)
+		}
+		if received == nil {
+			continue
+		}
+		message := map[string]any{}
+		received.addTo(message)
+		if sender == &worker.hostDisplay {
+			if message["host_width"] != uint32(3440) || message["host_height"] != uint32(1440) || message["host_hz"] != uint32(165) {
+				t.Fatalf("unexpected dimensions: %v", message)
+			}
+		} else if len(message) != 1 || message["host_width"] != uint32(2560) {
+			t.Fatalf("zero fields must be omitted: %v", message)
+		}
+	}
+}
+
+func TestReadyCancellation(t *testing.T) {
+	viewer, host := probePair(t, 0)
+	out, err := host.OpenUniStreamSync(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	if _, err = out.Write([]byte{hostReadyAck}); err != nil {
+		t.Fatal(err)
+	}
+	in, err := viewer.AcceptUniStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if err := readReady(ctx, in, &hostDisplay{}); err == nil || time.Since(started) > time.Second {
+		t.Fatalf("incomplete display should abort on cancellation: %v", err)
+	}
+}
 
 func TestFragmentsRoundTrip(t *testing.T) {
 	const seq = 0x12345678

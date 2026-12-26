@@ -1,34 +1,6 @@
 package main
 
-import (
-	"encoding/json"
-	"net/http"
-)
-
-func (a *app) adminSnapshot(w http.ResponseWriter, r *http.Request, p userPrincipal) {
-	ctx := r.Context()
-	devices, err := a.listDevices(ctx, deviceSelect+"coalesce(u.email,'免登录接收')"+deviceFrom+"ORDER BY d.created_at DESC LIMIT 500")
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	var totals struct{ Users, Devices, Pending, Approved int }
-	err = a.db.QueryRow(ctx, "SELECT (SELECT count(*) FROM users),(SELECT count(*) FROM devices),(SELECT count(*) FROM connection_sessions WHERE state='pending' AND expires_at>now()),(SELECT count(*) FROM connection_sessions WHERE state='approved' AND expires_at>now())").Scan(&totals.Users, &totals.Devices, &totals.Pending, &totals.Approved)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	var users, sessions, logs, grants json.RawMessage
-	err = a.db.QueryRow(ctx, "SELECT ("+jsonList+
-		"SELECT u.id,u.email,u.enabled,u.created_at,(SELECT count(*) FROM user_sessions us WHERE us.user_id=u.id AND us.revoked_at IS NULL AND us.refresh_until>now()) AS sessions,(SELECT max(created_at) FROM user_sessions us WHERE us.user_id=u.id) AS last_login,EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id=u.id AND role='admin') AS admin,(SELECT count(*) FROM devices WHERE owner_id=u.id) AS devices FROM users u ORDER BY u.created_at DESC LIMIT 250) t),("+
-		jsonList+"SELECT c.*,to_jsonb(s) AS stats FROM ("+visibleSessions+") c LEFT JOIN connection_statistics s ON s.session_id=c.id ORDER BY c.created_at DESC LIMIT 150) t),("+
-		jsonList+"SELECT id,user_id,event,subject,created_at FROM audit_logs ORDER BY id DESC LIMIT 250) t),("+jsonList+"SELECT target_id, source_id, created_at, trust_id IS NOT NULL AS trusted FROM device_authorizations ORDER BY created_at DESC LIMIT 1000) t)").Scan(&users, &sessions, &logs, &grants)
-	if err != nil {
-		internal(w, err)
-		return
-	}
-	reply(w, 200, map[string]any{"grants": grants, "totals": totals, "users": users, "devices": devices, "connections": sessions, "audit": logs})
-}
+import "net/http"
 
 func (a *app) adminUser(w http.ResponseWriter, r *http.Request, p userPrincipal) {
 	id := r.PathValue("id")
@@ -99,6 +71,9 @@ func (a *app) adminEnd(w http.ResponseWriter, r *http.Request, p userPrincipal) 
 		return
 	}
 	defer tx.Rollback(ctx)
+	if !liveAdmin(w, r, tx, p) {
+		return
+	}
 	tag, err := tx.Exec(ctx, "UPDATE connection_sessions SET state='ended',ended_at=now() WHERE id=$1 AND expires_at>now() AND state IN ('pending','approved')", id)
 	if err != nil {
 		internal(w, err)

@@ -5,7 +5,12 @@
 #include <QToolButton>
 #include <QThread>
 #include <QToolTip>
+#include <QGuiApplication>
+#include <QScreen>
+#include <QCursor>
+#ifdef Q_OS_WIN
 #include <qt_windows.h>
+#endif
 #include "gamestream.h"
 #include <QCloseEvent>
 #include <QPainter>
@@ -17,7 +22,11 @@
 #include <stdexcept>
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
+#if __has_include(<opus/opus_multistream.h>)
+#include <opus/opus_multistream.h>
+#else
 #include <opus_multistream.h>
+#endif
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
@@ -33,6 +42,9 @@ AVPacket *packet=nullptr;
 quint64 lastConversionUs=0;
 quint64 frameIntervalUs=0;
 SwsContext *converter=nullptr;
+int matrix=0;
+bool fullRange=false;
+std::atomic<bool> chroma444{false};
 // The decoder, the one-frame mailbox and the GUI can each own an image.
 std::array<QImage,3> videoBuffers;
 OpusMSDecoder *audio=nullptr;
@@ -46,11 +58,12 @@ void clearVideo() {
     lastConversionUs=0;
     sws_freeContext(converter);
     converter=nullptr;
+    matrix=0;
     videoBuffers={};
 }
 int initVideo(int format,int,int,int fps,void*,int slices) {
     frameIntervalUs=1'000'000/std::max(1,fps);
-    if (format!=VIDEO_FORMAT_H264) return -1;
+    if (format!=VIDEO_FORMAT_H264 && format!=VIDEO_FORMAT_H264_HIGH8_444) return -1;
     auto *codec=avcodec_find_decoder(AV_CODEC_ID_H264);
     decoder=avcodec_alloc_context3(codec);
     frame=av_frame_alloc();
@@ -87,15 +100,32 @@ int decode(PDECODE_UNIT unit) {
         }
         lastConversionUs=now;
         const auto w=frame->width,h=frame->height;
+        const auto previous=converter;
         converter=sws_getCachedContext(converter,w,h,AVPixelFormat(frame->format),w,h,
                                        AV_PIX_FMT_BGRA,SWS_BILINEAR,nullptr,nullptr,nullptr);
+        if (!converter) return DR_NEED_IDR;
+        // libswscale defaults to BT.601. Prefer the actual H.264 VUI, falling
+        // back to the negotiated colour space when the encoder omits it.
+        const bool bt709=frame->colorspace==AVCOL_SPC_BT709 ||
+            (frame->colorspace==AVCOL_SPC_UNSPECIFIED && unit->colorspace==COLORSPACE_REC_709);
+        const int colorMatrix=bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+        const bool full=frame->color_range==AVCOL_RANGE_JPEG;
+        if (converter!=previous || matrix!=colorMatrix || fullRange!=full) {
+            const int *coefficients=sws_getCoefficients(colorMatrix);
+            if (sws_setColorspaceDetails(converter,coefficients,full,coefficients,1,0,1<<16,1<<16)<0)
+                return DR_NEED_IDR;
+            matrix=colorMatrix;
+            fullRange=full;
+        }
+        chroma444.store(frame->format==AV_PIX_FMT_YUV444P || frame->format==AV_PIX_FMT_YUVJ444P,
+                        std::memory_order_relaxed);
         // currentFrame() can still have external readers. Never write to a shared buffer.
         const auto available=std::find_if(videoBuffers.begin(),videoBuffers.end(),[](const QImage &buffer){
             return buffer.isNull() || buffer.isDetached();
         });
         auto &image=available==videoBuffers.end()?videoBuffers.front():*available;
         if (image.size()!=QSize(w,h) || !image.isDetached()) image=QImage(w,h,QImage::Format_RGB32);
-        if (!converter || image.isNull()) return DR_NEED_IDR;
+        if (image.isNull()) return DR_NEED_IDR;
         uint8_t *planes[4]={image.bits()};
         int strides[4]={int(image.bytesPerLine())};
         if (sws_scale(converter,frame->data,frame->linesize,0,h,planes,strides)!=h) return DR_NEED_IDR;
@@ -211,8 +241,11 @@ Viewer::Viewer(QWidget *owner):QWidget(owner,Qt::Window) {
     clipboardNotice->setStyleSheet(hud->styleSheet());
     overlay->addWidget(clipboardNotice,0,0,Qt::AlignBottom|Qt::AlignHCenter);
     clipboardNotice->hide();
-    hudTimer.setInterval(1000);
-    connect(&hudTimer,&QTimer::timeout,this,&Viewer::updateHud);
+    performanceTimer.setInterval(1000);
+    connect(&performanceTimer,&QTimer::timeout,this,&Viewer::samplePerformance);
+    frameTimer.setSingleShot(true);
+    frameTimer.setTimerType(Qt::PreciseTimer);
+    connect(&frameTimer,&QTimer::timeout,this,&Viewer::refreshFrame);
     watchdog.setSingleShot(true);
     connect(&watchdog,&QTimer::timeout,this,&Viewer::checkStream);
 }
@@ -225,12 +258,25 @@ void Viewer::showClipboardNotice(const QString &message) {
     clipboardNotice->setVisible(!message.isEmpty());
 }
 Viewer::~Viewer(){stop();}
-void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::shared_ptr<PendingGameStreamIdentity> identity) {
+void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::shared_ptr<PendingGameStreamIdentity> identity,
+                   int hostWidth,int hostHeight,int hostHz) {
     if (active) return;
     active=this;
     fastRecovery=quality==StreamQuality::Competitive;
     estimatedKbps=downlinkKbps;
-    requested=streamProfile(quality,downlinkKbps);
+    auto *display=parentWidget() ? parentWidget()->screen() : screen();
+    const auto ratio=display->devicePixelRatio();
+    const auto pixels=display->size()*ratio;
+    requested=streamProfile(quality,downlinkKbps,{hostWidth,hostHeight,hostHz},
+                            {pixels.width(),pixels.height(),qRound(display->refreshRate())});
+    // Start at 1:1 physical pixels when the work area allows it. Leave space
+    // for the native title bar. User resize and fullscreen continue to fit.
+    QSize initial(int(std::ceil(requested.width/ratio)),int(std::ceil(requested.height/ratio)));
+    const auto available=display->availableGeometry().size()-QSize(24,56);
+    if (available.isValid() && (initial.width()>available.width() || initial.height()>available.height()))
+        initial.scale(available,Qt::KeepAspectRatio);
+    resize(initial);
+    presentation.reset(requested.fps);
     show();
     worker=std::thread([this,pin,quality,profile=requested,identity=std::move(identity)]() mutable {
         try {
@@ -270,6 +316,7 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
             QMetaObject::invokeMethod(this,[this,audible=output!=0]{
                 if (stopping) return;
                 audioAvailable=audible;
+                performanceTimer.start();
                 if (!shown.isNull()) updateStreamTitle();
                 if (recovering && !watchdog.isActive()) checkStream();
                 else if (!remoteLocked && !watchdog.isActive()) {
@@ -287,7 +334,8 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
 void Viewer::stop() {
     if (stopping.exchange(true)) return;
     watchdog.stop();
-    hudTimer.stop();
+    performanceTimer.stop();
+    frameTimer.stop();
     releaseInput();
     if (starting) LiInterruptConnection();
     if (worker.joinable()) worker.join();
@@ -325,6 +373,10 @@ void Viewer::setSecureDesktop(bool enabled) {
 void Viewer::resetDesktop() {
     releaseInput();
     watchdog.stop();
+    frameTimer.stop();
+    nextPaintUs=repaintUs=0;
+    repaintCount=0;
+    sample={};
     {
         QMutexLocker lock(&mutex);
         pending=QImage();
@@ -356,6 +408,15 @@ void Viewer::updateStreamTitle() {
     }
 }
 
+void Viewer::samplePerformance() {
+    if (!connected || stopping || remoteLocked) return;
+    const int limit=refreshLimit(requested.fps,qRound(screen()->refreshRate()));
+    presentation.observe(limit,repaintCount,repaintUs);
+    repaintCount=0;
+    repaintUs=0;
+    if (!hud->isHidden()) updateHud();
+}
+
 void Viewer::updateHud() {
     if (!connected || stopping) {
         hud->setText("等待串流数据…");
@@ -372,18 +433,28 @@ void Viewer::updateHud() {
         uint32_t rtt=0,variance=0;
         const auto network=LiGetEstimatedRttInfo(&rtt,&variance)?QString::number(rtt)+" ms":QStringLiteral("—");
         const auto latency=sample.timedFrames?QString::number(sample.frameTimeUs/(sample.timedFrames*1000.0),'f',1)+" ms":QStringLiteral("—");
-        QString target=QString("目标 %1p / %2 FPS · %3 Mbps").arg(requested.height).arg(requested.fps)
-            .arg(requested.bitrateKbps/1000.0,0,'f',1);
+        QString target=QString("请求 %1 × %2 / %3 FPS · %4 Mbps").arg(requested.width).arg(requested.height)
+            .arg(requested.fps).arg(requested.bitrateKbps/1000.0,0,'f',1);
         if (estimatedKbps>0) target+=QString("    连接时下行约 %1 Mbps").arg(estimatedKbps/1000.0,0,'f',1);
-        hud->setText(QString("绘制 %1 FPS    解码 %2 FPS    入队到绘制 %3\nRTT %4    视频接收 %5 Mbps\n%6")
+        hud->setText(QString("绘制 %1 FPS    解码 %2 FPS    入队到绘制 %3\nRTT %4    视频接收 %5 Mbps    绘制上限 %6 FPS    %7\n%8")
             .arg(qRound((displayed-sample.painted)*1e6/elapsedUs))
             .arg(qRound((decoded-sample.decoded)*1e6/elapsedUs))
-            .arg(latency,network).arg(received*8.0/elapsedUs,0,'f',1).arg(target));
+            .arg(latency,network).arg(received*8.0/elapsedUs,0,'f',1).arg(presentation.fps())
+            .arg(chroma444.load(std::memory_order_relaxed) ? "4:4:4" : "4:2:0").arg(target));
     } else hud->setText("正在采集性能数据…");
     sample={now,0,video.byteCountReceived,decoded,displayed,0};
 }
 
 void Viewer::refreshFrame() {
+    // Only pace a constrained display. While the timer is pending the decoder
+    // replaces the mailbox contents, so even a final static frame is presented.
+    const auto now=LiGetMicroseconds();
+    const int fps=presentation.fps();
+    const bool paced=fps>0 && fps<requested.fps && !recovering && !stalled;
+    if (paced && now<nextPaintUs) {
+        frameTimer.start(int((nextPaintUs-now+999)/1000));
+        return;
+    }
     QImage next;
     {
         QMutexLocker lock(&mutex);
@@ -391,6 +462,10 @@ void Viewer::refreshFrame() {
         shownQueuedUs=pendingQueuedUs;
     }
     if (stopping || remoteLocked || next.isNull()) return;
+    if (paced) {
+        const quint64 interval=1'000'000/fps;
+        nextPaintUs=(now-nextPaintUs<interval ? nextPaintUs : now)+interval;
+    } else nextPaintUs=0;
     const bool changed=shown.size()!=next.size() || !noticePanel->isHidden();
     shown=std::move(next);
     ++refreshed;
@@ -409,11 +484,15 @@ void Viewer::refreshFrame() {
         seenFrame=true;
         if (firstFrame) firstFrame(shown.size());
     }
-    const auto dirty=changed?rect():viewport();
+    const auto dirty=changed?rect():viewport().toAlignedRect();
     // refreshFrame already runs on the GUI thread and coalesces queued frames.
     // Deliver the current frame before a second round of low-priority updates.
-    if (isActiveWindow() && !isMinimized()) repaint(dirty);
-    else update(dirty);
+    if (isActiveWindow() && !isMinimized()) {
+        const auto started=LiGetMicroseconds();
+        repaint(dirty);
+        repaintUs+=LiGetMicroseconds()-started;
+        ++repaintCount;
+    } else update(dirty);
 }
 
 void Viewer::checkStream() {
@@ -466,9 +545,17 @@ void Viewer::showNotice(const QString &title, const QString &details) {
     noticePanel->show();
     update();
 }
-QRect Viewer::viewport() const {
-    auto s=shown.size().scaled(size(),Qt::KeepAspectRatio);
-    return QRect(QPoint((width()-s.width())/2,(height()-s.height())/2),s);
+QRectF Viewer::viewport() const {
+    // Fit and centre on physical pixel boundaries. At fractional DPI an
+    // integer logical target could resample a native-size frame by 1–2 px.
+    const auto ratio=devicePixelRatioF();
+    const auto pixels=size()*ratio;
+    auto target=shown.size().scaled(pixels,Qt::KeepAspectRatio);
+    const auto excess=target-shown.size();
+    if (excess.width()>=0 && excess.height()>=0 && std::min(excess.width(),excess.height())<ratio)
+        target=shown.size();
+    const QPoint offset((pixels.width()-target.width())/2,(pixels.height()-target.height())/2);
+    return QRectF(QPointF(offset)/ratio,QSizeF(target)/ratio);
 }
 void Viewer::paintEvent(QPaintEvent *event) {
     const auto paintStarted=LiGetMicroseconds();
@@ -479,14 +566,14 @@ void Viewer::paintEvent(QPaintEvent *event) {
     }
     const auto target=viewport();
     if (!target.contains(event->rect())) painter.fillRect(event->rect(),Qt::black);
-    if (target.size()*devicePixelRatioF()!=shown.size()) painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    if ((target.size()*devicePixelRatioF()).toSize()!=shown.size()) painter.setRenderHint(QPainter::SmoothPixmapTransform);
     painter.drawImage(target,shown);
     // Exposes, resizes and overlay updates can repaint the same image repeatedly.
-    if (awaitingPaint && event->region().intersects(target)) {
+    if (awaitingPaint && event->region().intersects(target.toAlignedRect())) {
         awaitingPaint=false;
         painted.fetch_add(1,std::memory_order_relaxed);
         drawingUs+=LiGetMicroseconds()-paintStarted;
-        if (hudTimer.isActive() && shownQueuedUs && shownQueuedUs>=sample.startUs) {
+        if (!hud->isHidden() && shownQueuedUs && shownQueuedUs>=sample.startUs) {
             sample.frameTimeUs+=LiGetMicroseconds()-shownQueuedUs;
             ++sample.timedFrames;
         }
@@ -503,6 +590,7 @@ void Viewer::hideEvent(QHideEvent *event) {
     QWidget::hideEvent(event);
 }
 
+#ifdef Q_OS_WIN
 namespace {
 bool clipGameCursor(HWND window) {
     RECT bounds{};
@@ -518,6 +606,7 @@ void unregisterGameMouse() {
     RegisterRawInputDevices(&mouse,1,sizeof mouse);
 }
 }
+#endif
 
 void Viewer::gameMouseUnavailable() {
     releaseInput();
@@ -527,9 +616,13 @@ void Viewer::gameMouseUnavailable() {
 
 void Viewer::setGameMouse(bool enable) {
     if (enable==gameMouse) return;
+#ifdef Q_OS_WIN
     const auto window=reinterpret_cast<HWND>(internalWinId());
+#endif
     if (enable) {
-        if (secureDesktop || !inputReady() || !window || GetForegroundWindow()!=window) return;
+        if (secureDesktop || !inputReady() || !isActiveWindow()) return;
+#ifdef Q_OS_WIN
+        if (!window || GetForegroundWindow()!=window) return;
         // Foreground mouse only. Qt still carries buttons and wheels.
         RAWINPUTDEVICE mouse{1,2,0,window};
         POINT cursor{};
@@ -543,20 +636,41 @@ void Viewer::setGameMouse(bool enable) {
             return;
         }
         previousCursor=QPoint(cursor.x,cursor.y);
+#else
+        // X11 permits pointer warping. Keep the ordinary absolute mouse on
+        // backends where recentering cannot be guaranteed (e.g. Wayland).
+        if (QGuiApplication::platformName()!="xcb") {
+            gameMouseUnavailable();
+            return;
+        }
+        previousCursor=QCursor::pos();
+        grabMouse();
+        if (mouseGrabber()!=this) {
+            gameMouseUnavailable();
+            return;
+        }
+        QCursor::setPos(mapToGlobal(rect().center()));
+#endif
         gameMouse=true;
         setCursor(Qt::BlankCursor);
         QToolTip::showText(mapToGlobal(QPoint(24,48)),"游戏鼠标已开启，按 F7 释放",this,{},1500);
     } else {
         gameMouse=false;
+#ifdef Q_OS_WIN
         ClipCursor(nullptr);
         unregisterGameMouse();
         if (window && GetForegroundWindow()==window) SetCursorPos(previousCursor.x(),previousCursor.y());
+#else
+        if (mouseGrabber()==this) releaseMouse();
+        if (isActiveWindow()) QCursor::setPos(previousCursor);
+#endif
         unsetCursor();
         QToolTip::hideText();
     }
     if (!stopping) updateStreamTitle();
 }
 
+#ifdef Q_OS_WIN
 bool Viewer::nativeEvent(const QByteArray &type,void *message,qintptr *result) {
     const auto *msg=static_cast<MSG*>(message);
     if (gameMouse && msg->message==WM_INPUT && GET_RAWINPUT_CODE_WPARAM(msg->wParam)==RIM_INPUT &&
@@ -583,6 +697,72 @@ bool Viewer::nativeEvent(const QByteArray &type,void *message,qintptr *result) {
     // Pass WM_INPUT on so the window procedure can clean up the raw input handle.
     return QWidget::nativeEvent(type,message,result);
 }
+#else
+namespace {
+// Qt delivers X keysyms in nativeVirtualKey() on xcb. Map printable keys
+// via Qt's unshifted letter names and distinguish right modifiers by keysym.
+int windowsKey(const QKeyEvent &event) {
+    const int key=event.key();
+    const auto symbol=event.nativeVirtualKey();
+    const bool keypad=event.modifiers().testFlag(Qt::KeypadModifier);
+    if (key>=Qt::Key_A && key<=Qt::Key_Z) return key;
+    if (key>=Qt::Key_0 && key<=Qt::Key_9) return keypad ? 0x60+key-Qt::Key_0 : key;
+    if (key>=Qt::Key_F1 && key<=Qt::Key_F24) return 0x70+key-Qt::Key_F1;
+    switch (key) {
+    case Qt::Key_Backspace: return 0x08;
+    case Qt::Key_Tab: case Qt::Key_Backtab: return 0x09;
+    case Qt::Key_Enter: case Qt::Key_Return: return 0x0D;
+    case Qt::Key_Pause: return 0x13;
+    case Qt::Key_CapsLock: return 0x14;
+    case Qt::Key_Escape: return 0x1B;
+    case Qt::Key_Space: return 0x20;
+    case Qt::Key_PageUp: return 0x21;
+    case Qt::Key_PageDown: return 0x22;
+    case Qt::Key_End: return 0x23;
+    case Qt::Key_Home: return 0x24;
+    case Qt::Key_Left: return 0x25;
+    case Qt::Key_Up: return 0x26;
+    case Qt::Key_Right: return 0x27;
+    case Qt::Key_Down: return 0x28;
+    case Qt::Key_Print: case Qt::Key_SysReq: return 0x2C;
+    case Qt::Key_Insert: return 0x2D;
+    case Qt::Key_Delete: return 0x2E;
+    case Qt::Key_Meta: return symbol==0xFFEC || symbol==0xFFE8 ? 0x5C : 0x5B;
+    case Qt::Key_Super_L: return 0x5B;
+    case Qt::Key_Super_R: return 0x5C;
+    case Qt::Key_Menu: return 0x5D;
+    case Qt::Key_NumLock: return 0x90;
+    case Qt::Key_ScrollLock: return 0x91;
+    case Qt::Key_Shift: return symbol==0xFFE2 ? 0xA1 : 0xA0;
+    case Qt::Key_Control: return symbol==0xFFE4 ? 0xA3 : 0xA2;
+    case Qt::Key_Alt: return symbol==0xFFEA ? 0xA5 : 0xA4;
+    case Qt::Key_AltGr: return 0xA5;
+    case Qt::Key_ParenRight: return '0';
+    case Qt::Key_Exclam: return '1';
+    case Qt::Key_At: return '2';
+    case Qt::Key_NumberSign: return '3';
+    case Qt::Key_Dollar: return '4';
+    case Qt::Key_Percent: return '5';
+    case Qt::Key_AsciiCircum: return '6';
+    case Qt::Key_Ampersand: return '7';
+    case Qt::Key_Asterisk: return keypad ? 0x6A : '8';
+    case Qt::Key_ParenLeft: return '9';
+    case Qt::Key_Colon: case Qt::Key_Semicolon: return 0xBA;
+    case Qt::Key_Plus: case Qt::Key_Equal: return keypad ? 0x6B : 0xBB;
+    case Qt::Key_Less: case Qt::Key_Comma: return keypad ? 0x6E : 0xBC;
+    case Qt::Key_Underscore: case Qt::Key_Minus: return keypad ? 0x6D : 0xBD;
+    case Qt::Key_Greater: case Qt::Key_Period: return keypad ? 0x6E : 0xBE;
+    case Qt::Key_Question: case Qt::Key_Slash: return keypad ? 0x6F : 0xBF;
+    case Qt::Key_QuoteLeft: case Qt::Key_AsciiTilde: return 0xC0;
+    case Qt::Key_BraceLeft: case Qt::Key_BracketLeft: return 0xDB;
+    case Qt::Key_Bar: case Qt::Key_Backslash: return 0xDC;
+    case Qt::Key_BraceRight: case Qt::Key_BracketRight: return 0xDD;
+    case Qt::Key_QuoteDbl: case Qt::Key_Apostrophe: return 0xDE;
+    default: return 0;
+    }
+}
+}
+#endif
 
 void Viewer::releaseInput() {
     setGameMouse(false);
@@ -594,6 +774,17 @@ void Viewer::releaseInput() {
     heldButtons.clear();
 }
 void Viewer::focusOutEvent(QFocusEvent*) { releaseInput(); }
+bool Viewer::event(QEvent *event) {
+    // QWidget normally consumes Tab to traverse its child controls.
+    if (event->type()==QEvent::KeyPress || event->type()==QEvent::KeyRelease) {
+        auto *press=static_cast<QKeyEvent *>(event);
+        if (press->key()==Qt::Key_Tab || press->key()==Qt::Key_Backtab) {
+            key(press,event->type()==QEvent::KeyPress);
+            return true;
+        }
+    }
+    return QWidget::event(event);
+}
 void Viewer::key(QKeyEvent *e,bool down) {
     if (e->isAutoRepeat()) return;
     if (e->key()==Qt::Key_F7) {
@@ -605,14 +796,12 @@ void Viewer::key(QKeyEvent *e,bool down) {
     }
     if (e->key()==Qt::Key_F8) {
         if (!down) return;
-        if (hudTimer.isActive()) {
-            hudTimer.stop();
+        if (!hud->isHidden()) {
             hud->hide();
         } else {
             sample={};
             updateHud();
             hud->show();
-            hudTimer.start();
         }
         return;
     }
@@ -620,8 +809,13 @@ void Viewer::key(QKeyEvent *e,bool down) {
         if (down) isFullScreen()?showNormal():showFullScreen();
         return;
     }
-    if (!inputReady() || !e->nativeVirtualKey()) return;
-    int vk=e->nativeVirtualKey();
+    if (!inputReady()) return;
+#ifdef Q_OS_WIN
+    const int vk=e->nativeVirtualKey();
+#else
+    const int vk=windowsKey(*e);
+#endif
+    if (!vk) return;
     if (down) heldKeys.insert(vk);
     else if (!heldKeys.remove(vk)) return;
     auto mods=e->modifiers();
@@ -629,21 +823,38 @@ void Viewer::key(QKeyEvent *e,bool down) {
             |(mods.testFlag(Qt::ControlModifier)?MODIFIER_CTRL:0)
             |(mods.testFlag(Qt::AltModifier)?MODIFIER_ALT:0)
             |(mods.testFlag(Qt::MetaModifier)?MODIFIER_META:0);
+    if (e->key()==Qt::Key_Enter) mask|=MODIFIER_EXTENDED;
     LiSendKeyboardEvent(vk,down?KEY_ACTION_DOWN:KEY_ACTION_UP,mask);
 }
 void Viewer::keyPressEvent(QKeyEvent *e){key(e,true);}
 void Viewer::keyReleaseEvent(QKeyEvent *e){key(e,false);}
 void Viewer::mouseMoveEvent(QMouseEvent *e) {
-    if (gameMouse || !inputReady()) return;
+    if (!inputReady()) return;
+    if (gameMouse) {
+#ifndef Q_OS_WIN
+        const auto centre=mapToGlobal(rect().center());
+        // Query the latest position so earlier queued X motion events cannot
+        // apply the same movement twice after warping to the centre.
+        const auto delta=QCursor::pos()-centre;
+        if (!delta.isNull() && isActiveWindow()) {
+            LiSendMouseMoveEvent(short(qBound(-32768,delta.x(),32767)),short(qBound(-32768,delta.y(),32767)));
+            QCursor::setPos(centre);
+        }
+#endif
+        return;
+    }
     auto view=viewport();
     if (view.width()<2 || view.height()<2) return;
-    auto p=e->position().toPoint()-view.topLeft();
-    LiSendMousePositionEvent(qBound(0,p.x(),view.width()-1),qBound(0,p.y(),view.height()-1),view.width(),view.height());
+    const auto ratio=devicePixelRatioF();
+    const auto p=((e->position()-view.topLeft())*ratio).toPoint();
+    const auto pixels=(view.size()*ratio).toSize();
+    LiSendMousePositionEvent(qBound(0,p.x(),pixels.width()-1),qBound(0,p.y(),pixels.height()-1),
+                             pixels.width(),pixels.height());
 }
 void Viewer::button(QMouseEvent *e,bool down) {
     if (!inputReady()) return;
     int b=e->button()==Qt::LeftButton?BUTTON_LEFT:e->button()==Qt::RightButton?BUTTON_RIGHT:e->button()==Qt::MiddleButton?BUTTON_MIDDLE:0;
-    if (!b || (down&&!viewport().contains(e->position().toPoint()))) return;
+    if (!b || (down&&!viewport().contains(e->position()))) return;
     mouseMoveEvent(e);
     if (down) heldButtons.insert(b);
     else if (!heldButtons.remove(b)) return;

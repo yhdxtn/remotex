@@ -75,13 +75,16 @@ struct Client {
     std::unique_ptr<ClientIdentity> identity;
     QByteArray uid=QUuid::createUuid().toByteArray(QUuid::Id128).left(16);
     QSslCertificate pinned;
+    // The stream worker is a native thread. Create its Qt event dispatcher
+    // before any network request can arm a timer, including the first /pair.
+    QEventLoop loop;
     QNetworkAccessManager http;
 
     explicit Client(const std::shared_ptr<PendingGameStreamIdentity> &pending):identity(takeIdentity(pending)) {
         http.setProxy(QNetworkProxy::NoProxy);
     }
 
-    QByteArray send(bool tls,QByteArray path,QByteArray query,const HTTP_REQUEST_DATA *data=nullptr) {
+    QNetworkReply *start(bool tls,QByteArray path,QByteArray query,const HTTP_REQUEST_DATA *data=nullptr) {
         QByteArray origin=tls?"https://127.0.0.2:47984":"http://127.0.0.2:47989";
         QNetworkRequest req(QUrl::fromEncoded(origin+path+"?"+query));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
@@ -98,7 +101,6 @@ struct Client {
         auto *reply=data && data->postBody
             ?http.post(req,QByteArray(reinterpret_cast<const char*>(data->postBody),data->postBodyLength))
             :http.get(req);
-        QEventLoop loop;
         QObject::connect(reply,&QNetworkReply::sslErrors,reply,[this,reply](const QList<QSslError> &list){
             if (reply->sslConfiguration().peerCertificate()!=pinned) return;
             for (const auto &e:list)
@@ -109,11 +111,16 @@ struct Client {
         QObject::connect(reply,&QNetworkReply::encrypted,reply,[this,reply]{
             if (reply->sslConfiguration().peerCertificate()!=pinned) reply->abort();
         });
-        QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);
         QTimer::singleShot(20000,reply,&QNetworkReply::abort);
+        return reply;
+    }
+
+    QByteArray finish(QNetworkReply *reply,bool tls) {
+        const auto wake=QObject::connect(reply,&QNetworkReply::finished,&loop,&QEventLoop::quit);
         if (!reply->isFinished()) loop.exec();
+        QObject::disconnect(wake);
         if (reply->error()!=QNetworkReply::NoError)
-            throw std::runtime_error((path+" "+reply->errorString().toUtf8()).constData());
+            throw std::runtime_error((reply->url().path()+" "+reply->errorString()).toStdString());
         require(!tls || reply->sslConfiguration().peerCertificate()==pinned,"Sunshine pin mismatch");
         return reply->readAll();
     }
@@ -136,13 +143,17 @@ struct Client {
             if (step!=LI_PS_SEND_REQ || !raw)
                 throw std::runtime_error("pair step failed "+std::to_string(step));
             if (raw->unverifiedCertPem) pinned=QSslCertificate(QByteArray(raw->unverifiedCertPem));
-            body=send(raw->useHttps,raw->path,raw->query,raw);
+            body=finish(start(raw->useHttps,raw->path,raw->query,raw),raw->useHttps);
         }
         require(!pinned.isNull(),"incomplete pairing");
     }
 
-    QByteArray get(QByteArray path,QByteArray params={}) {
-        auto result=send(true,path,"uniqueid="+uid+"&uuid="+QUuid::createUuid().toByteArray(QUuid::Id128)+params);
+    QNetworkReply *get(QByteArray path,QByteArray params={}) {
+        return start(true,path,"uniqueid="+uid+"&uuid="+QUuid::createUuid().toByteArray(QUuid::Id128)+params);
+    }
+
+    QByteArray checked(QNetworkReply *reply) {
+        auto result=finish(reply,true);
         QXmlStreamReader xml(result);
         require(xml.readNextStartElement() && xml.attributes().value("status_code").toInt()==200,"GameStream request rejected");
         return result;
@@ -188,8 +199,10 @@ std::shared_ptr<PendingGameStreamIdentity> prepareGameStreamIdentity() {
 Launch launchDesktop(const QByteArray &pin, StreamProfile profile, std::shared_ptr<PendingGameStreamIdentity> pending) {
     Client client(pending);
     client.pair(pin);
-    auto info=client.get("/serverinfo");
-    auto app=desktopId(client.get("/applist"));
+    // Some Sunshine builds serve these pinned HTTPS requests serially.
+    // A second outstanding handshake can starve /serverinfo until timeout.
+    auto info=client.checked(client.get("/serverinfo"));
+    auto app=desktopId(client.checked(client.get("/applist")));
     Launch launch{};
     launch.version=field(info,"appversion");
     launch.gfe=field(info,"GfeVersion");
@@ -207,17 +220,23 @@ Launch launchDesktop(const QByteArray &pin, StreamProfile profile, std::shared_p
     cfg.packetSize=profile.bitrateKbps<4000 ? 576 : 1072;
     cfg.audioConfiguration=AUDIO_CONFIGURATION_STEREO;
     cfg.supportedVideoFormats=VIDEO_FORMAT_H264;
+    // Sunshine advertises 4:4:4 only after probing its current encoder.
+    // Preserve chroma edges on coloured text when the link has room.
+    if (profile.prefer444 && (launch.codecs & SCM_H264_HIGH8_444))
+        cfg.supportedVideoFormats|=VIDEO_FORMAT_H264_HIGH8_444;
+    cfg.colorSpace=COLORSPACE_REC_709;
+    cfg.colorRange=COLOR_RANGE_LIMITED;
     cfg.streamingRemotely=STREAM_CFG_REMOTE;
     cfg.encryptionFlags=ENCFLG_ALL;
     require(RAND_bytes(reinterpret_cast<unsigned char*>(cfg.remoteInputAesKey),16)==1
             && RAND_bytes(reinterpret_cast<unsigned char*>(cfg.remoteInputAesIv),4)==1,"key generation failed");
     auto keyId=qFromBigEndian<quint32>(cfg.remoteInputAesIv);
     const auto mode=QByteArray::number(cfg.width)+"x"+QByteArray::number(cfg.height)+"x"+QByteArray::number(cfg.fps);
-    auto result=client.get("/launch","&appid="+QByteArray::number(app)+
+    auto result=client.checked(client.get("/launch","&appid="+QByteArray::number(app)+
         "&mode="+mode+"&additionalStates=1&sops=0&rikey="+QByteArray(cfg.remoteInputAesKey,16).toHex()+
         "&rikeyid="+QByteArray::number(keyId)+"&localAudioPlayMode=1&surroundAudioInfo="+
         QByteArray::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(cfg.audioConfiguration))+
-        "&remoteControllersBitmap=0&gcmap=0&gcpersist=0"+LiGetLaunchUrlQueryParameters());
+        "&remoteControllersBitmap=0&gcmap=0&gcpersist=0"+LiGetLaunchUrlQueryParameters()));
     launch.url=field(result,"sessionUrl0");
     require(launch.url.startsWith("rtspenc://") && launch.url.endsWith(":48010"),"encrypted RTSP required");
     launch.url.replace("127.0.0.1","127.0.0.2");

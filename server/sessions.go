@@ -67,6 +67,15 @@ func (a *app) requestConnection(w http.ResponseWriter, r *http.Request, p device
 		internal(w, err)
 		return
 	}
+	var enabled bool
+	if err = tx.QueryRow(ctx, "SELECT connections_enabled FROM system_settings WHERE singleton FOR SHARE").Scan(&enabled); err != nil {
+		internal(w, err)
+		return
+	}
+	if !enabled {
+		fail(w, 409, "connections_paused")
+		return
+	}
 	if byCode {
 		err = tx.QueryRow(ctx, `SELECT d.id::text FROM devices d LEFT JOIN users u ON d.owner_id=u.id WHERE device_code=$1 AND d.id<>$2 AND d.enabled AND coalesce(u.enabled,true)`, in.Code, p.ID).Scan(&in.Target)
 		if absent(err) {
@@ -97,14 +106,34 @@ func (a *app) requestConnection(w http.ResponseWriter, r *http.Request, p device
 		fail(w, 409, "target_offline")
 		return
 	}
-	if _, err = tx.Exec(ctx, "UPDATE connection_sessions SET state='ended',ended_at=expires_at WHERE expires_at<=now() AND source_id=$1 AND target_id=$2 AND state IN ('pending','approved')", p.ID, in.Target); err != nil {
-		internal(w, err)
-		return
-	}
-	var id string
 	if !allowed && !a.limit(w, r, "incoming:"+in.Target, 6, 60) {
 		return
 	}
+	// This transaction shares the advisory lock used by approvals and stats.
+	// The unique live pair index allows at most one row to be retired. When
+	// no sample exists, only the approval audit establishes the start time.
+	var previous string
+	var stale bool
+	err = tx.QueryRow(ctx, `UPDATE connection_sessions c
+		SET state='ended', ended_at=least(expires_at,now()), approved_trust_id=NULL
+		WHERE source_id=$1 AND target_id=$2 AND state IN ('pending','approved')
+		  AND (expires_at<=now() OR (state='approved' AND coalesce(
+		    (SELECT measured_at < now()-interval '30 seconds' FROM connection_statistics WHERE session_id=c.id),
+		    (SELECT max(created_at) < now()-interval '2 minutes' FROM audit_logs
+		      WHERE subject=c.id::text AND event IN ('connection.approved','connection.trusted'))
+		  )))
+		RETURNING id::text, expires_at>now()`, p.ID, in.Target).Scan(&previous, &stale)
+	if err != nil && !absent(err) {
+		internal(w, err)
+		return
+	}
+	if stale {
+		if err = audit(ctx, tx, p.Owner, "connection.stale_ended", previous); err != nil {
+			internal(w, err)
+			return
+		}
+	}
+	var id string
 	err = tx.QueryRow(ctx, "INSERT INTO connection_sessions(source_id,target_id,state,expires_at,controller_session,invitation) VALUES($1,$2,'pending',now()+interval '90 seconds',$3,$4) ON CONFLICT DO NOTHING RETURNING id::text", p.ID, in.Target, login, !allowed).Scan(&id)
 	if noRows(w, err, "request_already_open") {
 		return
@@ -116,6 +145,7 @@ func (a *app) requestConnection(w http.ResponseWriter, r *http.Request, p device
 		internal(w, err)
 		return
 	}
+	a.notifyDevices(p.ID, in.Target)
 	reply(w, 201, map[string]string{"id": id, "state": "pending"})
 }
 
@@ -162,14 +192,18 @@ func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p deviceP
 			return
 		}
 	}
-	tag, err := tx.Exec(ctx, "UPDATE connection_sessions SET state=$3, expires_at=CASE WHEN $3='approved' THEN now()+interval '15 minutes' ELSE expires_at END, ended_at=CASE WHEN $3='approved' THEN NULL ELSE now() END, approved_trust_id=CASE WHEN $3='approved' THEN NULLIF($4,'')::uuid ELSE NULL END "+
-		"WHERE id=$1 AND expires_at>now() AND (($3='ended' AND state IN ('pending','approved') AND (source_id=$2 OR target_id=$2)) OR ($3 IN ('approved','denied') AND state='pending' AND target_id=$2 AND (invitation OR EXISTS(SELECT 1 FROM device_authorizations g WHERE g.source_id=connection_sessions.source_id AND g.target_id=connection_sessions.target_id))))", id, p.ID, in.State, in.TrustID)
-	if err != nil {
-		internal(w, err)
-		return
+	var minutes int
+	if in.State == "approved" {
+		var ok bool
+		if minutes, ok = approvalMinutes(w, r, tx); !ok {
+			return
+		}
 	}
-	if tag.RowsAffected() == 0 {
-		fail(w, 409, "transition_unavailable")
+	var source, target string
+	err = tx.QueryRow(ctx, "UPDATE connection_sessions SET state=$3, expires_at=CASE WHEN $3='approved' THEN now()+make_interval(mins => $5) ELSE expires_at END, ended_at=CASE WHEN $3='approved' THEN NULL ELSE now() END, approved_trust_id=CASE WHEN $3='approved' THEN NULLIF($4,'')::uuid ELSE NULL END "+
+		"WHERE id=$1 AND expires_at>now() AND (($3='ended' AND state IN ('pending','approved') AND (source_id=$2 OR target_id=$2)) OR ($3 IN ('approved','denied') AND state='pending' AND target_id=$2 AND (invitation OR EXISTS(SELECT 1 FROM device_authorizations g WHERE g.source_id=connection_sessions.source_id AND g.target_id=connection_sessions.target_id)))) "+
+		"RETURNING source_id::text,target_id::text", id, p.ID, in.State, in.TrustID, minutes).Scan(&source, &target)
+	if noRows(w, err, "transition_unavailable") {
 		return
 	}
 	event := "connection." + in.State
@@ -183,6 +217,7 @@ func (a *app) decideConnection(w http.ResponseWriter, r *http.Request, p deviceP
 		internal(w, err)
 		return
 	}
+	a.notifyDevices(source, target)
 	w.WriteHeader(204)
 }
 

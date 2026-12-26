@@ -5,7 +5,11 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QRegularExpression>
+#ifdef Q_OS_WIN
 #include <qt_windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace {
 constexpr int pageSize=120;
@@ -23,9 +27,15 @@ bool validName(const QString &name) {
 }
 
 bool isOrdinary(const QString &path) {
+#ifdef Q_OS_WIN
     const auto native=QDir::toNativeSeparators(path);
     const auto attrs=GetFileAttributesW(reinterpret_cast<const wchar_t*>(native.utf16()));
     return attrs!=INVALID_FILE_ATTRIBUTES && !(attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE));
+#else
+    struct stat info{};
+    return lstat(QFile::encodeName(path).constData(),&info)==0 &&
+           (S_ISDIR(info.st_mode) || (S_ISREG(info.st_mode) && info.st_nlink==1));
+#endif
 }
 
 QString candidate(const QString &name,int number,bool directory) {

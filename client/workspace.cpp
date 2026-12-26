@@ -12,7 +12,7 @@
 
 namespace ui {
 QString style() {
-    return QStringLiteral(R"(
+    auto css=QStringLiteral(R"(
     QWidget {font-family:'Microsoft YaHei UI'; font-size:14px; color:#233353;}
     QWidget#workspace, QWidget#rail {background:#F3F4FE;}
     QWidget#list, QWidget#details, QWidget#loginCard {background:#fff; border:1px solid #E2E4F3; border-bottom:3px solid #E2E4F3; border-radius:20px;}
@@ -67,6 +67,10 @@ QString style() {
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:transparent;}
     QToolTip {background:#28274C; color:white; padding:6px;}
     )");
+#ifdef Q_OS_LINUX
+    css.replace("Microsoft YaHei UI","Noto Sans CJK SC").replace("Segoe UI","DejaVu Sans");
+#endif
+    return css;
 }
 
 bool motionEnabled(const QWidget *widget) {

@@ -24,8 +24,8 @@ header,.tools,.table-head,.health{display:flex;align-items:center;gap:12px}
 header,.table-head{justify-content:space-between}
 .caption{font-size:13px;color:#536372}
 .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:24px}
-.cards article,.health,.table-panel{background:#fff;border:1px solid #dfe7ee;border-radius:11px}
-.cards article{padding:17px 19px}
+.cards .metric,.health,.table-panel{background:#fff;border:1px solid #dfe7ee;border-radius:11px}
+.cards .metric{padding:17px 19px}
 .cards p{margin:0 0 10px;color:#536372;font-size:13px}
 .cards strong{font-size:30px;font-weight:740;font-variant-numeric:tabular-nums}
 .health{margin:14px 0;padding:12px 16px;font-size:14px;flex-wrap:wrap}
@@ -44,11 +44,11 @@ nav button,.identity button{display:flex;align-items:center;gap:12px;font-size:1
 nav button .el-icon,.identity .el-icon{font-size:18px}
 aside{position:sticky;top:0;height:100vh}
 nav button.active{background:#116961;color:#fff}
-.cards article{cursor:pointer;transition:border-color .2s}
-.cards article:hover{border-color:#1ca997}
-.cards article>.el-icon,.profile>.el-icon{float:right;background:#e2f5f0;color:#087c72;font-size:22px;border-radius:12px;padding:10px;box-sizing:content-box}
-.cards article:nth-child(2)>.el-icon{background:#e8f1ff;color:#3061ca}
-.cards article:nth-child(4)>.el-icon{background:#f0edff;color:#6544b6}
+.cards .metric{cursor:pointer;transition:border-color .2s}
+.cards .metric:hover{border-color:#1ca997}
+.cards .metric>.el-icon,.profile>.el-icon{float:right;background:#e2f5f0;color:#087c72;font-size:22px;border-radius:12px;padding:10px;box-sizing:content-box}
+.cards .metric:nth-child(2)>.el-icon{background:#e8f1ff;color:#3061ca}
+.cards .metric:nth-child(4)>.el-icon{background:#f0edff;color:#6544b6}
 .table-panel .el-table{--el-table-header-bg-color:#f6f8fb;--el-table-header-text-color:#4b6073;--el-table-text-color:#20374a;--el-table-row-hover-bg-color:#f3faf8;--el-table-border-color:#edf1f5}
 .table-panel .el-table td{padding:13px 0}
 .table-panel small,.uuid,.help{font-size:12px;line-height:1.6;color:#64768a;margin:3px 0 0}
@@ -60,4 +60,26 @@ nav button.active{background:#116961;color:#fff}
 .tools{flex-wrap:wrap}
 .login-panel .el-input__wrapper{border-radius:8px}
 .login-shell{background-color:#0d2534;background-image:radial-gradient(ellipse at 80% 100%,#15534d,transparent 68%),radial-gradient(#ffffff12 1px,transparent 1px);background-size:auto,22px 22px}
-@media(max-width:720px){aside{position:static;height:auto}.tools .caption{display:none}.table-head .el-input{width:185px}.table-panel{padding:0 8px 8px}.workspace{padding:18px 10px}.profile{overflow-wrap:anywhere}nav button{white-space:nowrap}.cards article>.el-icon{font-size:15px;padding:6px}}
+@media(max-width:720px){aside{position:static;height:auto}.tools .caption{display:none}.table-head .el-input{width:185px}.table-panel{padding:0 8px 8px}.workspace{padding:18px 10px}.profile{overflow-wrap:anywhere}nav button{white-space:nowrap}.cards .metric>.el-icon{font-size:15px;padding:6px}}
+
+.cards .metric{font:inherit;text-align:left;color:inherit;cursor:pointer;transition:border-color .18s,box-shadow .18s}
+.cards .metric:hover{border-color:#81bdb5;box-shadow:0 4px 16px #182f430c}
+.metric small{margin-top:7px;font-size:13px}
+.settings{max-width:810px;padding:8px 24px 20px}
+.settings h2{font-size:18px}
+.setting{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid #edf1f5;padding:20px 0}
+.setting b{font-size:15px}
+.setting small{margin-top:6px;font-size:13px}
+.setting .el-input-number{width:148px}
+.table-panel[aria-busy=true] .el-table__body{opacity:.68}
+.el-pagination{flex-wrap:wrap;gap:8px}
+.table-head .tools{min-width:0}
+.table-panel .el-table .cell{overflow-wrap:anywhere}
+@media(max-width:720px){
+  .table-panel .el-table .el-table-fixed-column--right{position:static!important}
+  .table-panel .el-pagination{justify-content:flex-start}
+  .cards .metric{padding:13px}
+  .cards .metric strong{font-size:25px}
+  .tools .el-button{margin-left:0}
+  .health .caption{margin-left:0}
+}

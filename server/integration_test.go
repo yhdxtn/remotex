@@ -153,6 +153,37 @@ func TestControlPlane(t *testing.T) {
 	controllerAccess = viewerAccess
 	call("POST", "/connections", sourceKey, request, 403)
 	call("PUT", grantPath, hostAccess, nil, 204)
+	settingsPath := "/admin/settings"
+	call("GET", settingsPath, viewerAccess, nil, 403)
+	initial := body(call("GET", settingsPath, adminAccess, nil, 200))
+	if initial["allow_registration"] != true || initial["registration"] != true || initial["connections"] != true {
+		t.Fatalf("unexpected initial access policy: %v", initial)
+	}
+	delete(initial, "allow_registration")
+	paused := map[string]any{"registration": false, "connections": false, "minutes": 5, "limit": 1, "revision": initial["revision"]}
+	call("PUT", settingsPath, viewerAccess, paused, 403)
+	call("PUT", settingsPath, adminAccess, paused, 204)
+	if body(call("PUT", settingsPath, adminAccess, initial, 409))["error"] != "settings_changed" {
+		t.Fatal("stale policy write was not rejected")
+	}
+	updated := body(call("GET", settingsPath, adminAccess, nil, 200))
+	if updated["revision"] == initial["revision"] || updated["registration"] != false || updated["connections"] != false || updated["minutes"] != float64(5) || updated["limit"] != float64(1) {
+		t.Fatalf("incorrect persisted access policy: %v", updated)
+	}
+	if body(call("POST", "/auth/register", "", accountInput{Email: schema + "-blocked@example.test", Password: password}, 403))["error"] != "registration_closed" {
+		t.Fatal("closed registration did not enforce the access policy")
+	}
+	if body(call("POST", "/connections", sourceKey, request, 409))["error"] != "connections_paused" {
+		t.Fatal("connection pause did not enforce the access policy")
+	}
+	initial["revision"] = updated["revision"]
+	call("PUT", settingsPath, adminAccess, initial, 204)
+	restored := body(call("GET", settingsPath, adminAccess, nil, 200))
+	for _, key := range []string{"registration", "connections", "minutes", "limit"} {
+		if restored[key] != initial[key] {
+			t.Fatalf("policy %s was not restored: %v", key, restored)
+		}
+	}
 	list := call("GET", "/devices?source="+source, viewerAccess, nil, 200)
 	if !bytes.Contains(list, []byte(target)) || !bytes.Contains(list, []byte("\"online\":true")) {
 		t.Fatalf("missing granted online device: %s", list)
@@ -174,10 +205,55 @@ func TestControlPlane(t *testing.T) {
 	call("POST", path+"/signals", sourceKey, map[string]string{"type": "offer", "value": "test candidate data"}, 403)
 	call("PATCH", path, sourceKey, map[string]string{"state": "approved"}, 409)
 	call("PATCH", path, targetKey, map[string]string{"state": "approved"}, 204)
-	stats := map[string]any{"local": "relay", "remote": "prflx", "packets": 20, "lost": 1, "kbps": 342}
+	stats := map[string]any{"local": "relay", "remote": "prflx", "packets": 20, "lost": 1, "kbps": 342, "sent": 2100, "received": 80}
 	call("POST", path+"/statistics", sourceKey, stats, 403)
 	call("POST", path+"/statistics", intruderKey, stats, 403)
 	call("POST", path+"/statistics", targetKey, stats, 204)
+	// Saving the current role must preserve both the login and its live session.
+	call("POST", "/admin/users/"+viewer["user_id"].(string)+"/role", adminAccess, map[string]string{"role": "user"}, 204)
+	call("GET", "/auth/sessions", viewerAccess, nil, 200)
+	snapshot := func(query string) map[string]any {
+		t.Helper()
+		return body(call("GET", "/admin/snapshot?"+query, adminAccess, nil, 200))
+	}
+	call("GET", "/admin/snapshot?section=connections&state=live", viewerAccess, nil, 403)
+	call("GET", "/admin/snapshot?section=users&page=0", adminAccess, nil, 400)
+	result := snapshot("section=connections&state=live&q=" + viewerEmail)
+	row := result["connections"].([]any)[0].(map[string]any)
+	if result["total"] != float64(1) || row["id"] != conn || row["target_name"] != "Host" || row["source_account"] != viewerEmail {
+		t.Fatalf("wrong connection metadata: %v", result)
+	}
+	totals := result["totals"].(map[string]any)
+	for field, want := range map[string]int{"Users": 3, "Devices": 3, "Grants": 1, "OnlineDevices": 2, "OnlineUsers": 2, "TURN": 1, "P2P": 0, "Approved": 1, "Sent": 2100, "Received": 80} {
+		if totals[field] != float64(want) {
+			t.Fatalf("unexpected %s: %v", field, totals)
+		}
+	}
+	stats["local"] = "host"
+	call("POST", path+"/statistics", targetKey, stats, 204)
+	result = snapshot("section=grants&q=host")
+	totals = result["totals"].(map[string]any)
+	if result["total"] != float64(1) || totals["P2P"] != float64(1) || totals["TURN"] != float64(0) || totals["Sent"] != float64(2100) {
+		t.Fatalf("wrong grant or updated path totals: %v", result)
+	}
+	if _, err = db.Exec(ctx, "UPDATE connection_statistics SET measured_at=now()-interval '1 minute' WHERE session_id=$1", conn); err != nil {
+		t.Fatal(err)
+	}
+	result = snapshot("section=audit&q=" + hostEmail)
+	if result["total"] == float64(0) || result["totals"].(map[string]any)["P2P"] != float64(0) {
+		t.Fatalf("stale report counted as live or audit actor missing: %v", result)
+	}
+	result = snapshot("section=users&page=2&page_size=2")
+	if len(result["users"].([]any)) != 1 || result["page"] != float64(2) || result["total"] != float64(3) || result["devices"] != nil {
+		t.Fatalf("wrong second page: %v", result)
+	}
+	result = snapshot("section=users&page=3&page_size=2")
+	if len(result["users"].([]any)) != 0 || result["total"] != float64(3) {
+		t.Fatalf("wrong empty page: %v", result)
+	}
+	if snapshot("section=users&q=%25")["total"] != float64(0) {
+		t.Fatal("search treated a percent sign as a wildcard")
+	}
 	call("GET", path+"/link", targetKey, nil, 200)
 	call("GET", path+"/link", intruderKey, nil, 403)
 	call("POST", path+"/signals", sourceKey, map[string]string{"type": "offer", "value": "test candidate data"}, 204)
@@ -353,6 +429,125 @@ func TestControlPlane(t *testing.T) {
 	call("GET", "/auth/sessions", newAccess, nil, 200)
 	call("POST", userPath+"/logout", adminAccess, nil, 204)
 	call("GET", "/auth/sessions", newAccess, nil, 401)
+	// Populate beyond the compatibility snapshot limit. The original live
+	// receivers must still be searchable, counted and launchable by their grantee.
+	adminSource, adminSourceKey := enroll(adminAccess, "Admin viewer")
+	call("PUT", "/devices/"+target+"/grants/"+adminSource, hostAccess, nil, 204)
+	_, err = db.Exec(ctx, `WITH created AS (
+		INSERT INTO devices(name,os,version,last_seen)
+		SELECT '分页设备-'||n,'Windows','test',now() FROM generate_series(1,520) n RETURNING id
+	) INSERT INTO device_credentials(device_id,secret_hash) SELECT id,convert_to(id::text,'UTF8') FROM created`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result = snapshot("section=devices&q=" + target)
+	row = result["devices"].([]any)[0].(map[string]any)
+	totals = result["totals"].(map[string]any)
+	if row["online"] != true || row["can_launch"] != true || totals["OnlineDevices"] != float64(2) || totals["Devices"] != float64(525) {
+		t.Fatalf("incorrect device outside legacy page: %v", result)
+	}
+	result = snapshot("section=devices&q=分页设备&page=6&page_size=100")
+	if result["total"] != float64(520) || len(result["devices"].([]any)) != 20 {
+		t.Fatal("failed to search and page by device name")
+	}
+	legacy := body(call("GET", "/admin/snapshot", adminAccess, nil, 200))
+	if len(legacy["devices"].([]any)) != 500 || legacy["users"] == nil || legacy["grants"] == nil || legacy["audit"] == nil || legacy["connections"] == nil {
+		t.Fatal("legacy snapshot changed")
+	}
+	t.Run("retry interrupted pair", func(t *testing.T) {
+		controllerAccess = adminAccess
+		call("POST", "/devices/self/heartbeat", targetKey, nil, 200)
+		trust := body(call("PUT", "/devices/self/trust/"+adminSource, targetKey, nil, 200))["trust_id"].(string)
+		retry := func(status int) string {
+			t.Helper()
+			result := body(call("POST", "/connections", adminSourceKey, request, status))
+			if status == 409 {
+				if result["error"] != "request_already_open" {
+					t.Fatalf("unexpected retry denial: %v", result)
+				}
+				return ""
+			}
+			if result["state"] != "pending" {
+				t.Fatalf("reused approval: %v", result)
+			}
+			return result["id"].(string)
+		}
+		old := retry(201)
+		retry(409)
+		call("PATCH", "/connections/"+old, targetKey, map[string]string{"state": "approved", "trust_id": trust}, 204)
+		// An old request timestamp alone cannot prove when the target approved it.
+		if _, err := db.Exec(ctx, "UPDATE connection_sessions SET created_at=now()-interval '4 minutes' WHERE id=$1", old); err != nil {
+			t.Fatal(err)
+		}
+		retry(409)
+		if _, err := db.Exec(ctx, "UPDATE audit_logs SET created_at=now()-interval '3 minutes' WHERE subject=$1 AND event='connection.trusted'", old); err != nil {
+			t.Fatal(err)
+		}
+		replacement := retry(201)
+		if old == replacement {
+			t.Fatal("retry reused old session ID")
+		}
+		call("GET", "/connections/"+old+"/link", targetKey, nil, 403)
+		call("GET", "/connections/"+replacement+"/link", targetKey, nil, 403)
+		call("PATCH", "/connections/"+replacement, targetKey, map[string]string{"state": "approved"}, 204)
+		if body(call("GET", "/connections/"+replacement+"/link", targetKey, nil, 200))["trusted_host"] != false {
+			t.Fatal("manual reapproval inherited secure desktop access")
+		}
+		// A fresh sample overrides an old approval. A stale sample permits
+		// only one of two simultaneous requests to replace the old session.
+		if _, err := db.Exec(ctx, "UPDATE audit_logs SET created_at=now()-interval '3 minutes' WHERE subject=$1 AND event='connection.approved'", replacement); err != nil {
+			t.Fatal(err)
+		}
+		call("POST", "/connections/"+replacement+"/statistics", targetKey, stats, 204)
+		retry(409)
+		if _, err := db.Exec(ctx, "UPDATE connection_statistics SET measured_at=now()-interval '31 seconds' WHERE session_id=$1", replacement); err != nil {
+			t.Fatal(err)
+		}
+		call("POST", "/connections", intruderKey, request, 401)
+		call("GET", "/connections/"+replacement+"/link", targetKey, nil, 200)
+		start := make(chan struct{})
+		responses := make(chan *httptest.ResponseRecorder, 2)
+		payload, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			go func() {
+				req := httptest.NewRequestWithContext(ctx, "POST", "/api/connections", bytes.NewReader(payload))
+				req.Header.Set("Authorization", "Bearer "+adminSourceKey)
+				req.Header.Set("X-RemoteX-Access", adminAccess)
+				rec := httptest.NewRecorder()
+				<-start
+				server.Config.Handler.ServeHTTP(rec, req)
+				responses <- rec
+			}()
+		}
+		close(start)
+		var pending string
+		for range 2 {
+			res := <-responses
+			result := body(res.Body.Bytes())
+			switch {
+			case res.Code == 201 && result["state"] == "pending" && pending == "":
+				pending = result["id"].(string)
+			case res.Code == 409 && result["error"] == "request_already_open":
+			default:
+				t.Fatalf("unexpected concurrent retry response: %d %v", res.Code, result)
+			}
+		}
+		if pending == "" || pending == replacement {
+			t.Fatal("expected exactly one new invitation")
+		}
+		call("GET", "/connections/"+replacement+"/link", targetKey, nil, 403)
+		call("GET", "/connections/"+pending+"/link", adminSourceKey, nil, 403)
+		var ended int
+		err = db.QueryRow(ctx, `SELECT count(*) FROM audit_logs l JOIN connection_sessions c ON c.id::text=l.subject
+			WHERE c.id IN ($1,$2) AND c.state='ended' AND c.ended_at IS NOT NULL AND c.approved_trust_id IS NULL
+			AND l.event='connection.stale_ended' AND l.user_id=$3`, old, replacement, admin["user_id"]).Scan(&ended)
+		if err != nil || ended != 2 {
+			t.Fatalf("expected two stale-session audits, got %d: %v", ended, err)
+		}
+	})
 	call("DELETE", "/devices/"+target, hostAccess, nil, 204)
 	call("POST", "/devices/self/heartbeat", targetKey, nil, 401)
 }

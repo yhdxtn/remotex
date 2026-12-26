@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 	"net/http"
 	"time"
@@ -55,6 +56,11 @@ func (a *app) trustSource(w http.ResponseWriter, r *http.Request, p devicePrinci
 
 func ticketKey(raw string) string { return "rx:launch:" + hex.EncodeToString(digest(raw)) }
 
+const launchTargets = `SELECT g.target_id FROM device_authorizations g
+	JOIN devices s ON s.id=g.source_id JOIN devices d ON d.id=g.target_id
+	LEFT JOIN users u ON u.id=d.owner_id
+	WHERE s.owner_id=@owner AND s.enabled AND d.enabled AND coalesce(u.enabled,true)`
+
 // The browser can request a handoff, but cannot choose a controller on a
 // different computer. A local logged-in client must redeem the ticket.
 func (a *app) issueLaunch(w http.ResponseWriter, r *http.Request, p userPrincipal) {
@@ -68,7 +74,7 @@ func (a *app) issueLaunch(w http.ResponseWriter, r *http.Request, p userPrincipa
 	}
 	ctx := r.Context()
 	var ok bool
-	err := a.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM device_authorizations g JOIN devices s ON s.id=g.source_id JOIN devices d ON d.id=g.target_id LEFT JOIN users u ON u.id=d.owner_id WHERE g.target_id=$1 AND s.owner_id=$2 AND s.enabled AND d.enabled AND coalesce(u.enabled,true))", target, p.ID).Scan(&ok)
+	err := a.db.QueryRow(ctx, "SELECT EXISTS("+launchTargets+" AND g.target_id=@target)", pgx.NamedArgs{"target": target, "owner": p.ID}).Scan(&ok)
 	if err != nil {
 		internal(w, err)
 		return

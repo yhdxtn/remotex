@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=RemoteX
+Type=Application
+Exec=RemoteX %u
+Icon=remotex
+Terminal=false
+Categories=Network;RemoteAccess;
+MimeType=x-scheme-handler/remotex;

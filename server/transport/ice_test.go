@@ -73,7 +73,7 @@ func TestICEDataPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			options := []ice.AgentOption{ice.WithCandidateTypes(tc.types), ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4})}
+			options := append(DesktopOptions(), ice.WithCandidateTypes(tc.types))
 			if localTURN {
 				options = append(options, ice.WithIncludeLoopback())
 			}

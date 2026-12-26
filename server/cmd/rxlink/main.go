@@ -4,13 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +23,7 @@ import (
 type config struct {
 	Origin, Session, Credential string
 	Viewer, Progress, Aux       bool
+	hostDisplay
 }
 type linkInfo struct {
 	Viewer                         bool
@@ -37,6 +36,7 @@ type offer struct {
 	Pin         [32]byte
 	Aux         bool `json:"aux,omitempty"`
 	Probe       bool `json:"probe,omitempty"`
+	Display     bool `json:"display,omitempty"`
 }
 type api struct {
 	client          *http.Client
@@ -86,7 +86,7 @@ func (a api) exchange(ctx context.Context, local offer, viewer bool) (offer, err
 	if err = a.request(ctx, "signals", map[string]string{"type": kind, "value": string(data)}, nil); err != nil {
 		return offer{}, err
 	}
-	for {
+	for retry := 80 * time.Millisecond; ; retry = min(2*retry, 350*time.Millisecond) {
 		var messages []struct{ Payload struct{ Type, Value string } }
 		if err = a.request(ctx, "signals", nil, &messages); err != nil {
 			return offer{}, err
@@ -101,7 +101,7 @@ func (a api) exchange(ctx context.Context, local offer, viewer bool) (offer, err
 		select {
 		case <-ctx.Done():
 			return offer{}, ctx.Err()
-		case <-time.After(350 * time.Millisecond):
+		case <-time.After(retry):
 		}
 	}
 }
@@ -157,15 +157,6 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 	}()
 	handshake, stop := context.WithTimeout(ctx, 50*time.Second)
 	defer stop()
-	var hostReady func(context.Context, string) error
-	if !c.Viewer {
-		var cleanup func()
-		hostReady, cleanup, err = prepareHost(ctx, secureHost)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-	}
 	var servers []*stun.URI
 	for _, raw := range []string{info.Stun, info.Turn} {
 		if raw == "" {
@@ -181,18 +172,30 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 		servers = append(servers, uri)
 	}
 	progress("gather")
-	options := []ice.AgentOption{ice.WithNetworkTypes([]ice.NetworkType{ice.NetworkTypeUDP4}), ice.WithSTUNGatherTimeout(3 * time.Second)}
-	ep, desc, err := transport.Gather(handshake, servers, append(options, extraOptions...)...)
+	ep, err := transport.StartGather(servers, append(transport.DesktopOptions(), extraOptions...)...)
 	if err != nil {
 		return err
 	}
 	defer ep.Close()
+	var hostReady func(context.Context, string) error
+	if !c.Viewer {
+		var cleanup func()
+		hostReady, cleanup, err = prepareHost(ctx, secureHost)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+	}
 	id, err := transport.NewIdentity()
 	if err != nil {
 		return err
 	}
+	desc, err := ep.Description(handshake)
+	if err != nil {
+		return err
+	}
 	progress("peer")
-	local := offer{Description: desc, Pin: id.Fingerprint(), Aux: c.Aux, Probe: true}
+	local := offer{Description: desc, Pin: id.Fingerprint(), Aux: c.Aux, Probe: true, Display: true}
 	peer, err := a.exchange(handshake, local, c.Viewer)
 	if err != nil {
 		return err
@@ -235,7 +238,11 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 	if c.Aux && peer.Aux {
 		tools = &auxiliary{input: messages, output: output}
 	}
-	return bridge(ctx, channel.Conn, c.Viewer, func() error {
+	var display *hostDisplay
+	if local.Display && peer.Display {
+		display = &c.hostDisplay
+	}
+	return bridge(ctx, channel.Conn, c.Viewer, display, func() error {
 		message := map[string]any{"pin": pin, "path": path, "viewer": c.Viewer}
 		if c.Viewer {
 			kbps := 0
@@ -247,6 +254,9 @@ func run(ctx context.Context, c config, input io.Reader, sink io.Writer, secureH
 				}
 			}
 			message["downlink_kbps"] = kbps
+			if display != nil {
+				display.addTo(message)
+			}
 		} else {
 			go a.report(ctx, channel.Conn, ep)
 		}

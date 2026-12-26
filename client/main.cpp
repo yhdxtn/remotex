@@ -24,6 +24,8 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLocalSocket>
+#include <QLockFile>
+#include <QStandardPaths>
 #include <QLocalServer>
 #include <QDir>
 #include <QLineEdit>
@@ -47,6 +49,12 @@
 #include <functional>
 #ifdef RX_PORTABLE
 #include "portable.h"
+#endif
+
+#ifdef Q_OS_WIN
+constexpr bool supportsTrustedHost = true;
+#else
+constexpr bool supportsTrustedHost = false;
 #endif
 
 class Window final : public QWidget {
@@ -85,6 +93,8 @@ public:
         connect(&devices,&QTableWidget::cellDoubleClicked,this,[this]{requestConnection();});
         timer.setInterval(1700);
         connect(&timer, &QTimer::timeout, this, [this] { tick(); });
+        changeRetry.setSingleShot(true);
+        connect(&changeRetry,&QTimer::timeout,this,&Window::waitForChanges);
         connect(&progressTimer,&QTimer::timeout,this,[this]{renderConnectionPhase();});
         loadReceiver();
         timer.start();
@@ -105,6 +115,7 @@ public:
         } else tick();
     }
     ~Window() override {
+        stopChangeWait();
         // Desktop is destroyed after the widgets referenced by its callback.
         desktop.sharing={};
         desktop.stop();
@@ -117,7 +128,13 @@ private:
     QString connectionPhase;
     bool accepting=false;
     QNetworkAccessManager network;
+    // A six-second change wait must not delay interactive approval or login.
+    QNetworkAccessManager changeNetwork;
     QPointer<QNetworkReply> loginReply;
+    QPointer<QNetworkReply> changeReply;
+    QTimer changeRetry;
+    int changeBackoff=2000;
+    bool eventsPending=false;
 #ifdef RX_PORTABLE
     QSettings settings{portable::config(),QSettings::IniFormat};
 #else
@@ -280,6 +297,8 @@ private:
 #ifdef RX_PORTABLE
         button(nav,"  网页唤起",[this]{toggleProtocol();},"nav",0xE71B);
         nav->addWidget(ui::label("   便携版    " RX_VERSION));
+#elif defined(Q_OS_LINUX)
+        nav->addWidget(ui::label("   Linux    " RX_VERSION));
 #else
         nav->addWidget(ui::label("   Windows    " RX_VERSION));
 #endif
@@ -382,14 +401,14 @@ private:
         quality=new QButtonGroup(this);
         auto *qualityRow=new QHBoxLayout;
         qualityRow->setSpacing(5);
-        const QStringList profiles={"清晰 1080p","流畅 720p","电竞 120 帧"};
+        const QStringList profiles={"清晰 2K","流畅 720p","电竞 120 帧"};
         for (int id=0;id<profiles.size();++id) {
             auto *option=new QPushButton(profiles.at(id));
             option->setObjectName("quality");
             option->setCheckable(true);
             option->setCursor(Qt::PointingHandCursor);
             const auto profile=preferredProfile(static_cast<StreamQuality>(id));
-            option->setToolTip(QString("%1 × %2 · 最高 %3 FPS · %4 Mbps\n连接时根据可用带宽调整\nF7 游戏鼠标   F8 性能   F11 全屏")
+            option->setToolTip(QString("%1 × %2 · 最高 %3 FPS · %4 Mbps\n按屏幕比例、刷新率和带宽调整\nF7 游戏鼠标   F8 性能   F11 全屏")
                 .arg(profile.width).arg(profile.height).arg(profile.fps).arg(profile.bitrateKbps/1000));
             quality->addButton(option,id);
             qualityRow->addWidget(option,1);
@@ -459,7 +478,7 @@ private:
         invite->addWidget(incomingText,1);
         button(invite,"拒绝",[this]{respond("denied");});
         button(invite,"仅本次允许",[this]{respond("approved");},"primary");
-        button(invite,"允许并信任",[this]{respond("approved",true);});
+        if (supportsTrustedHost) button(invite,"允许并信任",[this]{respond("approved",true);});
         layout->addWidget(incoming);
         incoming->hide();
         auto *workspace=new QWidget;
@@ -606,7 +625,10 @@ private:
         const int pollInterval=waiting.isEmpty()?1700:250;
         if (timer.interval()!=pollInterval) timer.setInterval(pollInterval);
         const bool ready=!paused && lastHeartbeat.isValid() && lastHeartbeat.elapsed()<35000;
-        availability->setText(paused?"已暂停接收":ready?"●  可以接收连接":"正在连接平台");
+        const auto requirement=receiverRequirement();
+        availability->setText(!requirement.isEmpty()?requirement:paused?"已暂停接收":ready?"●  可以接收连接":"正在连接平台");
+        pauseButton->setEnabled(requirement.isEmpty());
+        receiveAction->setEnabled(requirement.isEmpty());
         const QString styleName=ready?"ready":"hint";
         if (availability->objectName()!=styleName) {
             availability->setObjectName(styleName);
@@ -614,7 +636,7 @@ private:
             availability->style()->polish(availability);
         }
         localNumber->setText(localCode.isEmpty()?QString(paused?"接收已暂停":"正在获取…"):ui::formatted(localCode));
-        pauseButton->setText(paused?"恢复接收":"暂停接收");
+        pauseButton->setText(!requirement.isEmpty()?"仅控制端":paused?"恢复接收":"暂停接收");
         receiveAction->setText(pauseButton->text());
         copyButton->setEnabled(!localCode.isEmpty() && ready);
         loginButton->setEnabled(!signing && !sharing && !accepting);
@@ -663,6 +685,7 @@ private:
         incoming->hide();
         incomingId.clear();
         if(paused){
+            stopChangeWait();
             if(sharing)desktop.stop();
             status.setText("已暂停接收远程请求");
             if(!deviceKey.isEmpty())request("POST","/devices/self/pause",deviceKey,{},[this](int code,const QJsonDocument &data){
@@ -679,11 +702,23 @@ private:
         return "profiles/"+QString::fromLatin1(QCryptographicHash::hash(url.toEncoded()+'\n'+account.toUtf8(),QCryptographicHash::Sha256).toHex());
     }
 
+    static QString receiverRequirement(){
+#ifdef Q_OS_LINUX
+        if (qEnvironmentVariable("XDG_SESSION_TYPE")!="x11" || qEnvironmentVariableIsEmpty("XDG_SESSION_ID") ||
+            !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY"))
+            return "接收连接需要本机 X11 桌面";
+        if (!QFileInfo("/usr/bin/sunshine").isExecutable() &&
+            !QFileInfo(QCoreApplication::applicationDirPath()+"/sunshine/sunshine").isExecutable())
+            return "接收连接需要安装 Sunshine";
+#endif
+        return {};
+    }
+
     void loadReceiver(){
         origin=QUrl(server->text().trimmed());
         origin.setPath({});
         receiverPath=profileFor(origin,"#receiver");
-        paused=settings.value(receiverPath+"/paused",false).toBool();
+        paused=!receiverRequirement().isEmpty() || settings.value(receiverPath+"/paused",false).toBool();
         profile=settings.value(receiverPath+"/active",receiverPath).toString();
         if(profile==receiverPath && !email->text().isEmpty()){
             auto old=profileFor(origin,email->text().trimmed().toLower());
@@ -692,7 +727,7 @@ private:
         deviceKey=unprotectSecret(settings.value(profile+"/device").toByteArray());
         if(settings.contains(profile+"/device") && deviceKey.isEmpty()){
             paused=true;
-            status.setText("无法解密本机凭证，请使用原 Windows 用户和便携目录。");
+            status.setText("无法解密本机凭证，请检查当前系统用户和凭据存储。");
         }
         updateActions();
     }
@@ -727,7 +762,8 @@ private:
             req.setRawHeader("Authorization", "Bearer " + credential);
         if(path=="/connections" && method=="POST")
             req.setRawHeader("X-RemoteX-Access",access);
-        auto *reply = network.sendCustomRequest(req, method, QJsonDocument(body).toJson(QJsonDocument::Compact));
+        auto &manager=path=="/devices/self/changes" ? changeNetwork : network;
+        auto *reply = manager.sendCustomRequest(req, method, QJsonDocument(body).toJson(QJsonDocument::Compact));
         const int current = generation;
         QTimer::singleShot(12000, reply, [reply] {
             if (!reply->isFinished())
@@ -755,6 +791,8 @@ private:
             {"invalid_credentials","账号或密码错误"}, {"device_grant_required","目标设备尚未授权本机"},
             {"target_offline","设备码无效或对方未在线"}, {"request_already_open","已有等待中的请求或有效授权"},
             {"controller_login_required","请重新登录后再发起控制"},
+            {"connections_paused","管理员已暂停新连接"},
+            {"capacity_reached","平台并发已满，请稍后再试"},
             {"device_limit_or_account_disabled","设备绑定失败，请检查账号状态和设备数量"},
             {"transition_unavailable","该请求已失效，或这台设备无权执行此操作"},
             {"try_again_later","请求频率过高，请稍后重试"},
@@ -855,13 +893,14 @@ private:
             loginFeedback.setStyleSheet({});
             if(sharing || accepting){loginNotice("请先停止本机共享。");return;}
             ++generation;
+            stopChangeWait();
             working=false;
             const auto oldOrigin=origin;
             const auto priorDevice=deviceKey;
             const bool claimGuest=profile==receiverPath && origin==endpoint && !priorDevice.isEmpty();
             origin=endpoint;
             receiverPath=profileFor(origin,"#receiver");
-            paused=settings.value(receiverPath+"/paused",false).toBool();
+            paused=!receiverRequirement().isEmpty() || settings.value(receiverPath+"/paused",false).toBool();
             profile=loginProfile;
             applyTokens(data.object());
             settings.setValue("server", origin.toString());
@@ -914,6 +953,7 @@ private:
         waiting.clear();
         endProgress();
         ++generation;
+        stopChangeWait();
         working = false;
         settings.remove(profile + "/refresh");
         access.clear();
@@ -964,6 +1004,51 @@ private:
         });
     }
 
+    bool canWaitForChanges() const {
+        return !paused && !signing && !deviceKey.isEmpty() && !deviceId.isEmpty() && lastHeartbeat.isValid();
+    }
+
+    void stopChangeWait() {
+        changeRetry.stop();
+        changeBackoff=2000;
+        eventsPending=false;
+        if (auto *reply=changeReply.data()) {
+            changeReply.clear();
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
+        }
+    }
+
+    // Keep a single, independent wait. Only the usual authenticated event
+    // snapshot can start a connection. Periodic polling covers a lost wake-up.
+    void waitForChanges() {
+        if (!canWaitForChanges() || changeReply || changeRetry.isActive()) return;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        changeReply=request("GET","/devices/self/changes",deviceKey,{},[this,elapsed](int code,const QJsonDocument &data) {
+            changeReply.clear();
+            if (!canWaitForChanges()) return;
+            const bool changed=code==200 && data.object().value("changed").toBool();
+            if (!changed && code!=204) {
+                // Back off on outages. Older servers may have no /changes route.
+                changeRetry.start(code==404 || code==405 ? 300000 : changeBackoff);
+                changeBackoff=qMin(60000,changeBackoff*2);
+                return;
+            }
+            changeBackoff=2000;
+            const int minimum=changed ? 250 : 6000;
+            changeRetry.start(qMax(0,minimum-int(elapsed.elapsed())));
+            if (!changed || requesting) return;
+            if (working) {
+                eventsPending=true;
+                return;
+            }
+            working=true;
+            pollEvents();
+        });
+    }
+
     void tick()
     {
         if (working || signing || (paused && access.isEmpty()) || origin.scheme()!="https" || origin.host().isEmpty() ||
@@ -1011,7 +1096,7 @@ private:
                 deviceKey = data.object().value("credential").toString().toLatin1();
                 const auto sealed = protectSecret(deviceKey);
                 if(sealed.isEmpty()){
-                    status.setText("Windows 无法保存设备凭证，请检查当前用户权限。");
+                    status.setText("无法安全保存凭证，请解锁系统密钥环或检查用户权限。");
                     return;
                 }
                 if(!pendingReceiver.isEmpty()){
@@ -1044,6 +1129,7 @@ private:
                 if (code != 200) {
                     working = false;
                     lastHeartbeat.invalidate();
+                    stopChangeWait();
                     updateActions();
                     if (code == 401) {
                         waiting.clear();
@@ -1059,10 +1145,13 @@ private:
                 localCode=data.object()["code"].toString();
                 lastHeartbeat.restart();
                 updateActions();
-                sync();
+                waitForChanges();
+                if (!waiting.isEmpty()) pollEvents();
+                else sync();
             });
             return;
         }
+        waitForChanges();
         if (!waiting.isEmpty()) pollEvents();
         else sync();
     }
@@ -1098,7 +1187,14 @@ private:
     }
 
     void pollEvents(){
+            eventsPending=false;
             request("GET","/devices/self/events",deviceKey,{},[this](int code,const QJsonDocument &data) {
+                // A commit may have raced the snapshot already in flight.
+                // Take one newer snapshot without refreshing the device list.
+                if (code==200 && eventsPending && canWaitForChanges()) {
+                    pollEvents();
+                    return;
+                }
                 working = false;
                 if (code == 200) {
                     if(sessionData!=data.array()){
@@ -1115,7 +1211,7 @@ private:
                             auto marker=record["trust_id"].toString();
                             auto source=record["source_id"].toString();
                             auto saved=unprotectSecret(settings.value(trustKey(source)).toByteArray());
-                            if(!marker.isEmpty() && saved==marker.toUtf8()){
+                            if(supportsTrustedHost && !marker.isEmpty() && saved==marker.toUtf8()){
                                 accepting=true;
                                 request("PATCH","/connections/"+id,deviceKey,{{"state","approved"},{"trust_id",marker}},
                                     [this,id,source,marker](int rc,const QJsonDocument &doc){
@@ -1135,8 +1231,10 @@ private:
                             if(incomingId!=id){
                                 incomingId=id;
                                 incomingPeer=source;
-                                incomingText->setText(QString("%1 · %2（%3）请求查看屏幕、听取声音、操作键鼠、同步文本剪贴板及使用共享目录。\n信任后，这台设备再次连接将自动获准。")
-                                    .arg(record["source_account"].toString(),record["source_name"].toString(),ui::formatted(record["source_code"].toString())));
+                                auto description=QString("%1 · %2（%3）请求查看屏幕、听取声音、操作键鼠、同步文本剪贴板及使用共享目录。")
+                                    .arg(record["source_account"].toString(),record["source_name"].toString(),ui::formatted(record["source_code"].toString()));
+                                if (supportsTrustedHost) description+="\n信任后，这台设备再次连接将自动获准。";
+                                incomingText->setText(description);
                                 incoming->show();
                                 QApplication::alert(this);
                             }
@@ -1163,7 +1261,7 @@ private:
                     updateActions();
                 } else {
                     message(code,data);
-                    if(code==401){waiting.clear();desktop.stop();lastHeartbeat.invalidate();endProgress();}
+                    if(code==401){waiting.clear();desktop.stop();lastHeartbeat.invalidate();stopChangeWait();endProgress();}
                 }
             });
     }
@@ -1265,7 +1363,7 @@ private:
         detailCode->setText(ui::formatted(d["code"].toString("—")));
         connectButton->setVisible(!self && !id.isEmpty());
         connectButton->setEnabled(codeButton->isEnabled() && !self && d["online"].toBool());
-        trustButton->setVisible(!self && !id.isEmpty());
+        trustButton->setVisible(supportsTrustedHost && !self && !id.isEmpty());
         receiveAction->setVisible(self);
         if(id.isEmpty())detailHint->setText("选择列表中的设备，或输入对方设备码。");
         else if(self)detailHint->setText("这是本机。输入对方的设备码即可发起连接。");
@@ -1480,7 +1578,7 @@ int main(int argc, char **argv)
             || !QFileInfo::exists(application.applicationDirPath()+"/rxlink.exe"))return 4;
 #endif
         if(ui::mascot(96).isNull())return 6;
-        const QByteArray input = "RemoteX DPAPI integration";
+        const QByteArray input = "RemoteX secure storage integration";
         const auto output=protectSecret(input);
         return output.isEmpty() || output==input || unprotectSecret(output)!=input || !QSslSocket::supportsSsl();
     }
@@ -1494,6 +1592,14 @@ int main(int argc, char **argv)
 #endif
     const auto pipeName=QStringLiteral("RemoteX-")+QString::fromLatin1(QCryptographicHash::hash(identity,QCryptographicHash::Sha256).toHex().left(24));
     const auto url=application.arguments().value(1);
+#ifdef Q_OS_LINUX
+    // The lock prevents two simultaneous starts from unlinking a live local socket.
+    const auto runtime=QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if(runtime.isEmpty()) return 2;
+    QLockFile primaryLock(runtime+"/"+pipeName+".lock");
+    const bool isPrimary=primaryLock.tryLock();
+    if(isPrimary) QLocalServer::removeServer(pipeName);
+#endif
     QLocalServer server;
     server.setSocketOptions(QLocalServer::UserAccessOption);
     QLocalSocket prior;
@@ -1504,6 +1610,9 @@ int main(int argc, char **argv)
         prior.disconnectFromServer();
         return 0;
     }
+#ifdef Q_OS_LINUX
+    if(!isPrimary) return 2;
+#endif
     Window window;
     QObject::connect(&server,&QLocalServer::newConnection,&window,[&]{
         while(auto *socket=server.nextPendingConnection()){
