@@ -205,22 +205,12 @@ Viewer::Viewer(QWidget *owner):QWidget(owner,Qt::Window) {
     )");
     overlay->addWidget(hud,0,0,Qt::AlignTop|Qt::AlignLeft);
     hud->hide();
-    clipboardNotice=new QLabel("本机剪贴板正被其他程序占用，释放后请重新复制");
+    clipboardNotice=new QLabel;
     clipboardNotice->setObjectName("clipboardNotice");
     clipboardNotice->setAttribute(Qt::WA_TransparentForMouseEvents);
     clipboardNotice->setStyleSheet(hud->styleSheet());
     overlay->addWidget(clipboardNotice,0,0,Qt::AlignBottom|Qt::AlignHCenter);
     clipboardNotice->hide();
-    clipboardWatch.setInterval(1000);
-    // A blocked copy produces no QClipboard signal. Check for a sustained
-    // lock without opening the clipboard or reading its contents.
-    connect(&clipboardWatch,&QTimer::timeout,this,[this,previous=HWND{},sequence=DWORD{}]() mutable {
-        const auto holder=GetOpenClipboardWindow();
-        const auto current=GetClipboardSequenceNumber();
-        clipboardNotice->setVisible(holder && holder==previous && current==sequence);
-        previous=holder;
-        sequence=current;
-    });
     hudTimer.setInterval(1000);
     connect(&hudTimer,&QTimer::timeout,this,&Viewer::updateHud);
     watchdog.setSingleShot(true);
@@ -228,12 +218,11 @@ Viewer::Viewer(QWidget *owner):QWidget(owner,Qt::Window) {
 }
 void Viewer::showTools(bool enabled) {
     files->setVisible(enabled);
-    if (enabled) {
-        if (!clipboardWatch.isActive()) clipboardWatch.start();
-    } else {
-        clipboardWatch.stop();
-        clipboardNotice->hide();
-    }
+    if (!enabled) clipboardNotice->hide();
+}
+void Viewer::showClipboardNotice(const QString &message) {
+    clipboardNotice->setText(message);
+    clipboardNotice->setVisible(!message.isEmpty());
 }
 Viewer::~Viewer(){stop();}
 void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::shared_ptr<PendingGameStreamIdentity> identity) {
@@ -298,7 +287,6 @@ void Viewer::begin(QByteArray pin,StreamQuality quality,int downlinkKbps,std::sh
 void Viewer::stop() {
     if (stopping.exchange(true)) return;
     watchdog.stop();
-    clipboardWatch.stop();
     hudTimer.stop();
     releaseInput();
     if (starting) LiInterruptConnection();

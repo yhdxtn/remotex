@@ -6,6 +6,9 @@
 #include <QTimer>
 
 Desktop::Desktop(QWidget *parent):QObject(parent),owner(parent),tools(parent) {
+    tools.clipboardStatusChanged=[this]{
+        if (window) window->showClipboardNotice(tools.clipboardNotice());
+    };
     tools.send=[this](QJsonObject message){
         if(!id.isEmpty()) link.write(QJsonDocument(message).toJson(QJsonDocument::Compact)+'\n');
     };
@@ -85,6 +88,7 @@ void Desktop::handleLine(const QByteArray &line) {
         if (window) return;
         if (progress) progress(QString("%1 · 正在安全配对…").arg(mode));
         window=new Viewer(owner);
+        window->showClipboardNotice(tools.clipboardNotice());
         window->openFiles=[this]{showFiles(window);};
         window->showTools(tools.available());
         window->progress=[this](QString phase){if(progress)progress(phase);};

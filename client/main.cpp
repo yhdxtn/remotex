@@ -12,7 +12,7 @@
 #include <QDialogButtonBox>
 
 #include <QApplication>
-#include <QClipboard>
+#include "textclipboard.h"
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFormLayout>
@@ -646,8 +646,14 @@ private:
 
     void copyLocal(){
         if(localCode.isEmpty())return;
-        QApplication::clipboard()->setText(localCode);
-        status.setText("已复制本机设备码");
+        copyText(localCode,"已复制本机设备码");
+    }
+
+    void copyText(const QString &value,const QString &success){
+        const auto result=TextClipboard::write(this,value);
+        if (result==TextClipboard::Result::Done) status.setText(success);
+        else if (result==TextClipboard::Result::Busy) status.setText("本机剪贴板被占用，请稍后重新复制");
+        else status.setText("写入剪贴板失败，请重试");
     }
 
     void toggleReceiver(){
@@ -1239,8 +1245,7 @@ private:
     void copySelected(const QString &key){
         const auto value=selectedDevice()[key].toString();
         if(value.isEmpty()){status.setText("请先选择设备");return;}
-        QApplication::clipboard()->setText(value);
-        status.setText(key=="code"?"已复制设备码":"已复制设备 ID");
+        copyText(value,key=="code"?"已复制设备码":"已复制设备 ID");
     }
 
     void renderDetails(){

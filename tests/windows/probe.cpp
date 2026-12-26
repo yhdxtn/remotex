@@ -27,6 +27,7 @@
 #include <QCheckBox>
 #include <QStackedWidget>
 #include <QClipboard>
+#include <QScopeGuard>
 #include <qt_windows.h>
 #include <QHeaderView>
 #include <QFormLayout>
@@ -66,23 +67,39 @@ public:
     }
     ~ToolsProbe() {
         if (window) delete window;
-        if (original && QApplication::clipboard()->text().contains(nonce)) {
+        if (forward) tools.send=std::move(forward);
+        if (!original || clipboardProtected || !OpenClipboard(nullptr)) return;
+        QString current;
+        const bool restore=readText(current) && isTestText(current);
+        const auto sequence=GetClipboardSequenceNumber();
+        CloseClipboard();
+        if (restore && sequence==GetClipboardSequenceNumber()) {
             tools.stop();
-            QApplication::clipboard()->setMimeData(original.release());
+            if (original->formats().isEmpty()) QApplication::clipboard()->clear();
+            else QApplication::clipboard()->setMimeData(original.release());
         }
     }
     bool activateShare() {return tools.shared.setRoot(folder.path());}
     bool prepare() {
         if (!folder.isValid() || !QDir(folder.path()).mkdir("Upload")) return false;
         if (!nonce.isEmpty()) {
-            const auto forward=tools.send;
-            tools.send=[forward](QJsonObject message){
-                if (message.contains("clipboard")) record("Clipboard update submitted to transport");
+            originalSequence=GetClipboardSequenceNumber();
+            snapshotClipboard();
+            forward=tools.send;
+            tools.send=[this](QJsonObject message){
+                if (message.contains("clipboard")) {
+                    const auto bytes=QByteArray::fromBase64(message.value("clipboard").toString().toLatin1());
+                    const auto text=QString::fromUtf8(bytes).replace("\r\n","\n");
+                    if (!isTestText(text)) protectClipboard();
+                    if (clipboardProtected || text!=(host?inbound:outbound)) return;
+                    // Only the actual RemoteX transport sees this marker. Another
+                    // clipboard redirector mirroring the same PCs cannot pass the test.
+                    message["clipboard"]=QString::fromLatin1((text+wireMarker).toUtf8().toBase64());
+                    submitted=true;
+                    record("Clipboard update submitted to transport");
+                }
                 forward(message);
             };
-            original=std::make_unique<QMimeData>();
-            const auto *clipboard=QApplication::clipboard()->mimeData();
-            if (clipboard) for (const auto &type:clipboard->formats()) original->setData(type,clipboard->data(type));
         }
         if (host) {
             return write("return.bin",data('R'));
@@ -90,30 +107,11 @@ public:
         return write("return.bin","original") && write("Upload/payload.bin",data('S')) && write("Upload/empty.txt",{});
     }
     void tick(QWidget *owner) {
+        if (!nonce.isEmpty() && !original && !clipboardProtected && snapshotAttempts<3 &&
+            snapshotDelay.elapsed()>1000) snapshotClipboard();
         if (!tools.available()) return;
-        const auto outbound=QString("RemoteX 剪贴板验证 📋\n%1 controller").arg(nonce);
-        const auto inbound=QString("RemoteX 剪贴板验证 📋\n%1 receiver").arg(nonce);
-        QString clipboardText;
-        const bool canCopy=(!clipboardOk || (host && lastReceipt!=GetClipboardSequenceNumber())) && OpenClipboard(nullptr);
-        if (!canCopy && !clipboardOk && !reportedBusy) {
-            reportedBusy=true;
-            record("Windows clipboard busy before copy");
-        }
-        if (canCopy) {
-            CloseClipboard();
-            clipboardText=QApplication::clipboard()->text().replace("\r\n","\n");
-        }
+        if (original && !clipboardProtected) probeClipboard(owner);
         if (host) {
-            if (!clipboardOk && clipboardText.contains(nonce) && clipboardText!=outbound && !unexpectedText) {
-                record("Clipboard text included test marker but text differed");
-                unexpectedText=true;
-            }
-            if (clipboardText==outbound) {
-                QApplication::clipboard()->setText(inbound);
-                clipboardOk=QApplication::clipboard()->text().replace("\r\n","\n")==inbound;
-                if (clipboardOk) record("Unicode clipboard received and sent back");
-            }
-            if (canCopy) lastReceipt=GetClipboardSequenceNumber();
             if (!filesOk && read("Upload (1)/payload.bin")==data('S') && QFileInfo::exists(folder.filePath("Upload (1)/empty.txt"))) {
                 filesOk=true;
                 record("Uploaded folder verified including empty file and conflict suffix");
@@ -123,16 +121,6 @@ public:
         if (!window) {
             window=makeFileBrowser(owner,&tools,folder.path());
             window->show();
-        }
-        if (!clipboardOk && clipboardText==inbound) {
-            clipboardOk=true;
-            record("Unicode clipboard round trip verified");
-        }
-        if (canCopy && !clipboardOk && (!copy.isValid() || copy.elapsed()>3500)) {
-            QApplication::clipboard()->setText(outbound);
-            record(QApplication::clipboard()->text().contains(nonce)
-                   ? "Test text copied on controller" : "Local clipboard write failed");
-            copy.restart();
         }
         auto *local=window->findChild<QTreeWidget*>("localFiles");
         auto *remote=window->findChild<QTreeWidget*>("remoteFiles");
@@ -151,7 +139,7 @@ public:
             record("Downloaded file checksum verified; original preserved");
         }
     }
-    bool passed() const {return clipboardOk && filesOk;}
+    bool passed() const {return clipboardOk && (nonce.isEmpty() || submitted) && filesOk;}
     QString details() const {
         if (!window) return "file window closed";
         QStringList labels;
@@ -208,6 +196,106 @@ public:
         return app.exec();
     }
 private:
+    bool isTestText(const QString &text) const {
+        return text==outbound || text==inbound || text==outbound+wireMarker || text==inbound+wireMarker;
+    }
+    void protectClipboard() {
+        if (!clipboardProtected) record("Clipboard changed outside probe; stopped clipboard test");
+        clipboardProtected=true;
+    }
+    void snapshotClipboard() {
+        snapshotDelay.restart();
+        ++snapshotAttempts;
+        if (snapshotAttempts==3) record("Last attempt to preserve clipboard before test");
+        if (originalSequence!=GetClipboardSequenceNumber()) {
+            protectClipboard();
+            return;
+        }
+        // Qt's OLE backend can block when another process holds the clipboard.
+        // Defer the snapshot to a later tick, and never accept a partial copy.
+        if (!OpenClipboard(nullptr)) return;
+        const int count=CountClipboardFormats();
+        CloseClipboard();
+        auto snapshot=std::make_unique<QMimeData>();
+        if (count) {
+            const auto *clipboard=QApplication::clipboard()->mimeData();
+            if (!clipboard) return;
+            const auto formats=clipboard->formats();
+            if (formats.isEmpty()) return;
+            for (const auto &type:formats) {
+                if (GetOpenClipboardWindow() || originalSequence!=GetClipboardSequenceNumber()) return;
+                const auto bytes=clipboard->data(type);
+                if (bytes.isNull()) return;
+                snapshot->setData(type,bytes);
+            }
+        }
+        if (originalSequence==GetClipboardSequenceNumber()) original=std::move(snapshot);
+    }
+    // Keep each read, write and verification under one Windows clipboard lock.
+    static bool readText(QString &text) {
+        if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return true;
+        const auto handle=static_cast<HGLOBAL>(GetClipboardData(CF_UNICODETEXT));
+        if (!handle) return false;
+        const auto count=std::min<SIZE_T>(GlobalSize(handle)/sizeof(wchar_t),65536);
+        const auto *first=static_cast<const wchar_t*>(GlobalLock(handle));
+        if (!first) return false;
+        const auto *end=std::find(first,first+count,L'\0');
+        if (end!=first+count) text=QString::fromWCharArray(first,end-first).replace("\r\n","\n");
+        GlobalUnlock(handle);
+        return true;
+    }
+    static bool copyAndVerify(const QString &text) {
+        const auto native=QString(text).replace("\n","\r\n");
+        const auto memory=GlobalAlloc(GMEM_MOVEABLE,(native.size()+1)*sizeof(wchar_t));
+        if (!memory) return false;
+        auto *buffer=static_cast<wchar_t*>(GlobalLock(memory));
+        if (buffer) {
+            const auto length=native.toWCharArray(buffer);
+            buffer[length]=L'\0';
+            GlobalUnlock(memory);
+        }
+        if (!buffer || !EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT,memory)) {
+            GlobalFree(memory);
+            return false;
+        }
+        QString actual;
+        return readText(actual) && actual==text;
+    }
+    void probeClipboard(QWidget *owner) {
+        if (clipboardOk && (!host || lastReceipt==GetClipboardSequenceNumber())) return;
+        if (!OpenClipboard(reinterpret_cast<HWND>(owner->winId()))) {
+            if (!reportedBusy) record("Windows clipboard busy before copy");
+            reportedBusy=true;
+            return;
+        }
+        const auto close=qScopeGuard([]{CloseClipboard();});
+        QString text;
+        if (!readText(text)) return;
+        if (!isTestText(text) && GetClipboardSequenceNumber()!=originalSequence) {
+            if (text.contains(nonce)) record("Clipboard text included test marker but text differed");
+            protectClipboard();
+            return;
+        }
+        if (host) {
+            if (text!=outbound+wireMarker) return;
+            // A repeated challenge needs a fresh reply even after local success.
+            if (copyAndVerify(inbound)) {
+                lastReceipt=GetClipboardSequenceNumber();
+                clipboardOk=true;
+                record("Unicode clipboard received and sent back");
+            } else record("Local clipboard write failed");
+            return;
+        }
+        if (copy.isValid() && submitted && text==inbound+wireMarker) {
+            clipboardOk=true;
+            record("Unicode clipboard round trip verified");
+        } else if (!copy.isValid() || copy.elapsed()>3500) {
+            if (copyAndVerify(outbound)) {
+                copy.restart();
+                record("Test text copied on controller");
+            } else record("Local clipboard write failed");
+        }
+    }
     static QByteArray data(char seed) {
         QByteArray result(FileShare::blockSize*2+37,Qt::Uninitialized);
         for(qsizetype i=0;i<result.size();++i) result[i]=char((i*13+seed)%251);
@@ -235,16 +323,20 @@ private:
         }
         return false;
     }
-    DWORD lastReceipt=0;
+    DWORD originalSequence=0,lastReceipt=0;
     SessionTools &tools;
-    bool host,clipboardOk=false,filesOk=false,reportedBusy=false;
+    std::function<void(QJsonObject)> forward;
+    bool host,clipboardOk=false,filesOk=false,reportedBusy=false,submitted=false;
     QString nonce;
+    const QString wireMarker=QStringLiteral(" \u00b7 RemoteX");
+    const QString outbound=QString("RemoteX 剪贴板验证 📋\n%1 controller").arg(nonce);
+    const QString inbound=QString("RemoteX 剪贴板验证 📋\n%1 receiver").arg(nonce);
     QTemporaryDir folder;
     QPointer<QDialog> window;
     std::unique_ptr<QMimeData> original;
-    bool unexpectedText=false;
-    QElapsedTimer copy;
-    int phase=0;
+    bool clipboardProtected=false;
+    QElapsedTimer copy,snapshotDelay;
+    int phase=0,snapshotAttempts=0;
 };
 
 class Pattern : public QWidget {
@@ -566,7 +658,7 @@ int main(int argc,char**argv){
             app.exit((host?(pattern.mouse && pattern.keys && tone):passed) && (!tools || tools->passed())?0:4);
             return;
         }
-        if (tools && started) tools->tick(&w);
+        if (tools) tools->tick(&w);
         if(host && (started || (guest && announced))){
             if(!pattern.isVisible()){
                 pattern.setWindowFlag(Qt::WindowStaysOnTopHint);

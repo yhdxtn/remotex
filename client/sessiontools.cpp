@@ -9,17 +9,19 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QMimeData>
+#include <QCryptographicHash>
 #include <QPushButton>
 #include <QStandardPaths>
-#include <QUuid>
 #include <QVBoxLayout>
 #include <qt_windows.h>
 #include <utility>
 
 namespace {
-constexpr qsizetype clipboardLimit=64*1024;
-const char clipboardTag[]="application/x-remotex-clipboard";
+struct ClipboardRead {
+    TextClipboard::Result result=TextClipboard::Result::Skipped;
+    quint32 sequence;
+    QByteArray text;
+};
 
 bool interactiveDesktop() {
     HDESK desktop=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);
@@ -34,7 +36,9 @@ bool interactiveDesktop() {
 QJsonObject failure(const QString &message) {return {{"error",message}};}
 }
 
-SessionTools::SessionTools(QWidget *owner):QObject(owner) {
+SessionTools::SessionTools(QWidget *owner):QObject(owner),clipboardOwner(owner) {
+    clipboardWatch.setInterval(1000);
+    connect(&clipboardWatch,&QTimer::timeout,this,&SessionTools::checkClipboardHolder);
     connect(QApplication::clipboard(),&QClipboard::dataChanged,this,&SessionTools::clipboardChanged);
     clipboardRetry.setSingleShot(true);
     connect(&clipboardRetry,&QTimer::timeout,this,&SessionTools::syncClipboard);
@@ -55,7 +59,6 @@ void SessionTools::start(bool viewer) {
     stop();
     controller=viewer;
     serial=lastRequest=0;
-    clipboardMarker=QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
 
 void SessionTools::stop() {
@@ -67,16 +70,24 @@ void SessionTools::stop() {
 void SessionTools::setChannel(bool open) {
     channel=open;
     if (!open) clearOperations("文件和剪贴板通道已关闭");
+    else watchClipboard();
 }
 
 void SessionTools::setUnlocked(bool enabled) {
     unlocked=enabled;
     if (!enabled) clearOperations("Windows 已锁屏，解锁后可继续传输");
+    else watchClipboard();
 }
 
 void SessionTools::clearOperations(const QString &reason) {
     ++generation;
     shared.reset();
+    clipboardWatch.stop();
+    lastHolder=0;
+    ++clipboardRevision;
+    localBusy=peerBusy=waitingForClipboard=false;
+    recentCopy.invalidate();
+    recentDigest.clear();
     clipboardRetry.stop();
     pendingText.clear();
     if (lastRequest>0) lastReply={{"reply",lastRequest},{"result",failure(reason)}};
@@ -86,18 +97,54 @@ void SessionTools::clearOperations(const QString &reason) {
     if (dialog) dialog->close();
 }
 
+void SessionTools::watchClipboard() {
+    if (!available() || clipboardWatch.isActive()) return;
+    // Start at the current copy. Never export clipboard history on connect or unlock.
+    clipboardSequence=GetClipboardSequenceNumber();
+    clipboardWatch.start();
+}
+
+void SessionTools::checkClipboardHolder() {
+    // A blocked copy produces no change notification. Only share a busy bit,
+    // never process details, clipboard formats or previous clipboard contents.
+    const bool active=interactiveDesktop();
+    auto holder=active ? reinterpret_cast<quintptr>(GetOpenClipboardWindow()) : 0;
+    // OpenClipboard(nullptr) has no associated window. Check it only after a
+    // failed operation, including when the retry budget was exhausted.
+    if (active && !holder && waitingForClipboard) {
+        if (OpenClipboard(reinterpret_cast<HWND>(clipboardOwner->winId()))) {
+            CloseClipboard();
+            waitingForClipboard=false;
+        } else holder=1;
+    }
+    const auto sequence=GetClipboardSequenceNumber();
+    const bool busy=holder && holder==lastHolder && sequence==lastHolderSequence;
+    lastHolder=holder;
+    lastHolderSequence=sequence;
+    if (busy==localBusy) return;
+    localBusy=busy;
+    if (!controller) send({{"clipboard_busy",busy}});
+    else if (clipboardStatusChanged) clipboardStatusChanged();
+}
+
+QString SessionTools::clipboardNotice() const {
+    if (!available() || (!localBusy && !peerBusy)) return {};
+    if (localBusy && peerBusy) return "两端剪贴板都被占用，请结束重复的远控连接后重新复制";
+    return localBusy ? "本机剪贴板被占用，释放后请重新复制" : "远端剪贴板被占用，释放后请重新复制";
+}
+
 void SessionTools::clipboardChanged() {
-    if (!available() || applyingClipboard) return;
-    if (clipboardRetry.isActive() && clipboardSequence==GetClipboardSequenceNumber()) return;
+    if (!available() || clipboardSequence==GetClipboardSequenceNumber()) return;
     queueClipboard({});
 }
 
 void SessionTools::queueClipboard(QString remoteText) {
-    clipboardRetry.stop();
+    ++clipboardRevision;
     pendingText=std::move(remoteText);
     clipboardSequence=GetClipboardSequenceNumber();
     clipboardAttempts=0;
-    syncClipboard();
+    // Coalesce notifications and leave the Windows clipboard callback first.
+    clipboardRetry.start(0);
 }
 
 void SessionTools::syncClipboard() {
@@ -105,40 +152,42 @@ void SessionTools::syncClipboard() {
         pendingText.clear();
         return;
     }
-    // Qt's Windows OLE backend sleeps on the GUI thread when another process
-    // has the clipboard open. Retry asynchronously and prefer newer copies.
-    const auto retry=[this]{
-        // Retry briefly at paste speed, then back off for longer contention.
-        if (++clipboardAttempts<=64) clipboardRetry.start(clipboardAttempts<=16 ? 40 : 250);
-        else pendingText.clear();
-    };
-    if (!OpenClipboard(nullptr)) {
-        retry();
-        return;
-    }
-    CloseClipboard();
-    if (clipboardSequence!=GetClipboardSequenceNumber()) {
-        pendingText.clear();
-        return;
-    }
     if (!pendingText.isEmpty()) {
-        auto *mime=new QMimeData;
-        mime->setData(clipboardTag,clipboardMarker.toUtf8());
-        mime->setText(pendingText);
-        applyingClipboard=true;
-        QApplication::clipboard()->setMimeData(mime);
-        applyingClipboard=false;
-        // Another application can take the clipboard between the preflight
-        // and OleSetClipboard. An unchanged sequence means no data was set.
-        if (clipboardSequence==GetClipboardSequenceNumber()) retry();
-        else pendingText.clear();
+        quint32 sequence=clipboardSequence;
+        const auto result=TextClipboard::write(clipboardOwner,pendingText,clipboardSequence,&sequence);
+        finishClipboard(result,sequence,pendingText.toUtf8());
         return;
     }
-    const auto *mime=QApplication::clipboard()->mimeData();
-    if (!mime || !mime->hasText() || mime->hasUrls() || mime->data(clipboardTag)==clipboardMarker.toUtf8()) return;
-    const auto text=mime->text().toUtf8();
-    if (!text.isEmpty() && text.size()<=clipboardLimit)
-        send({{"clipboard",QString::fromLatin1(text.toBase64())}});
+    // GetClipboardData may wait for the source application to render text.
+    // Do not block video, input, or the UI while it resolves the request.
+    QtFuture::makeReadyVoidFuture().then(QtFuture::Launch::Async,[sequence=clipboardSequence]{
+        ClipboardRead copy;
+        copy.sequence=sequence;
+        if (interactiveDesktop()) copy.result=TextClipboard::read(sequence,copy.text,&copy.sequence);
+        return copy;
+    }).then(this,[this,revision=clipboardRevision](const ClipboardRead &copy){
+        if (revision==clipboardRevision) finishClipboard(copy.result,copy.sequence,copy.text);
+    });
+}
+
+void SessionTools::finishClipboard(TextClipboard::Result result,quint32 sequence,const QByteArray &text) {
+    waitingForClipboard=result==TextClipboard::Result::Busy;
+    if (waitingForClipboard && ++clipboardAttempts<=64) {
+        clipboardRetry.start(clipboardAttempts<=16 ? 40 : 250);
+        return;
+    }
+    const bool inbound=!pendingText.isEmpty();
+    pendingText.clear();
+    if (result!=TextClipboard::Result::Done || sequence!=GetClipboardSequenceNumber() ||
+        !available() || !interactiveDesktop()) return;
+    clipboardSequence=sequence;
+    // A second remote client may rewrite this same text under a fresh sequence.
+    const auto digest=QCryptographicHash::hash(text,QCryptographicHash::Sha256);
+    recentSequence=sequence;
+    if (!inbound && recentCopy.isValid() && recentCopy.elapsed()<2000 && digest==recentDigest) return;
+    recentDigest=digest;
+    recentCopy.restart();
+    if (!inbound) send({{"clipboard",QString::fromLatin1(text.toBase64())}});
 }
 
 QString SessionTools::prepareShare() {
@@ -165,13 +214,29 @@ bool SessionTools::changeShare(const QString &directory) {
 
 void SessionTools::receive(const QJsonObject &message) {
     if (!available() || !interactiveDesktop()) return;
+    if (controller && message.value("clipboard_busy").isBool()) {
+        peerBusy=message.value("clipboard_busy").toBool();
+        if (clipboardStatusChanged) clipboardStatusChanged();
+        return;
+    }
     if (message.contains("clipboard")) {
+        constexpr auto limit=TextClipboard::limit;
         const auto encoded=message.value("clipboard").toString().toLatin1();
-        if (encoded.isEmpty() || encoded.size()>4*((clipboardLimit+2)/3)) return;
+        if (encoded.isEmpty() || encoded.size()>4*((limit+2)/3)) return;
         const auto plain=QByteArray::fromBase64Encoding(encoded,QByteArray::AbortOnBase64DecodingErrors);
-        if (!plain || plain.decoded.isEmpty() || plain.decoded.size()>clipboardLimit) return;
-        const auto text=QString::fromUtf8(plain.decoded);
-        if (!text.isEmpty()) queueClipboard(text);
+        if (!plain || plain.decoded.isEmpty() || plain.decoded.size()>limit) return;
+        if (!plain.decoded.isValidUtf8() || plain.decoded.contains(char(0))) return;
+        const auto text=QString::fromUtf8(plain.decoded).replace("\r\n","\n");
+        if (recentCopy.isValid() && recentCopy.elapsed()<2000 && recentSequence==GetClipboardSequenceNumber() &&
+            QCryptographicHash::hash(text.toUtf8(),QCryptographicHash::Sha256)==recentDigest) {
+            // A -> B -> A while the clipboard is busy must cancel the old B retry.
+            if (!pendingText.isEmpty()) {
+                clipboardRetry.stop();
+                pendingText.clear();
+            }
+            return;
+        }
+        queueClipboard(text);
         return;
     }
     if (controller) {

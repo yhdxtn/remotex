@@ -24,6 +24,7 @@ public:
     void setRemoteLocked(bool locked);
     void setSecureDesktop(bool enabled);
     void showTools(bool enabled);
+    void showClipboardNotice(const QString &message);
     std::function<void()> openFiles;
     std::function<void(QString)> finished;
     std::function<void(QString)> progress;
@@ -70,7 +71,6 @@ private:
     QMutex mutex;
     StreamProfile requested{};
     int estimatedKbps=0;
-    QTimer clipboardWatch;
     QLabel *clipboardNotice=nullptr;
     QTimer hudTimer;
     QLabel *hud=nullptr;
